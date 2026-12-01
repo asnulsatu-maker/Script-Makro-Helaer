@@ -1,0 +1,684 @@
+local Players, RS, CoreGui, RunService =
+	game:GetService("Players"),
+	game:GetService("ReplicatedStorage"),
+	game:GetService("CoreGui"),
+	game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Auto ON langsung saat dijalankan
+local isEnabled = true
+local isMinimized = false
+local skillAnyWave = true
+local preBlastMode = false -- false = PAS LEDAKAN (0.02s), true = SEBELUM LEDAKAN (0.28s)
+local place1AfterImmuneMode = false -- false = HP < 70%, true = <FULL AFTER IMMUNE
+local autoPlace2 = true
+local autoUpgradeGunToHp = true
+local autoSkipWave = true
+local manualGunMaxed = false
+local gunDamageMaxedDetected = false
+local healthMaxedDetected = false
+
+local currentWave, lastHP, lastMaxHP, lastDiamond, connections = 0, nil, nil, nil, {}
+local triggerCount3, triggerCount2, triggerCount1 = 0, 0, 0
+
+local PLACE3_COOLDOWN = 5.0
+local IMMUNE_DURATION = 4.0
+local PLACE2_INTERVAL = 0.5
+local LEAD_PAS_LEDAKAN = 0.02
+local LEAD_SEBELUM_LEDAKAN = 0.28
+local HP_PLACE1_THRESHOLD = 70
+local HIGH_DMG_THRESHOLD = 200
+
+local SKIP_WAVE_INTERVAL = 0.85
+local SKIPPING_STATE_HOLD = 1.2
+local UI_SCAN_INTERVAL = 0.4
+local IMMUNE_SCAN_INTERVAL = 0.2
+local UPGRADE_INTERVAL = 0.3
+local GUN_MAX_UPGRADES = 8
+local MAXED_SCAN_INTERVAL = 0.45
+
+local lastSkipWaveTick, lastSkippingSeenClock = 0, -math.huge
+local lastUiScanTick, lastImmuneScanTick, lastPlace2Tick, lastUpgradeTick, lastMaxedScanTick = 0, 0, 0, 0, 0
+local skipUiDetectedNow, skippingTextDetectedNow, pendingGunBuyCheck = false, false, false
+local gunUpgradeCount = 0
+local lastCountText = ""
+
+local lastPlace3FireClock = -math.huge
+local sessionId, activeSessionId, sessionFirstBlastClock = 0, 0, 0
+local sessionStartClock, sessionEndClock, sessionFiredPlace3 = 0, 0, false
+local immuneCurrentlyActive, immuneEndedClock, immuneStatusTag = false, nil, "WAIT"
+local lastReplayResetClock = 0
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then return hui end
+	end
+	return CoreGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ CoreGui, PlayerGui, guiParent }) do
+	local old = p and p:FindFirstChild("CombinedWaveAutoPlaceUI")
+	if old then pcall(function() old:Destroy() end) end
+end
+
+local function corner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+	return inst
+end
+
+local function lbl(parent, size, pos, bg, color, text, ts, bold, align)
+	local t = Instance.new("TextLabel")
+	t.Size, t.Position = size, pos
+	t.BackgroundTransparency = bg and 0 or 1
+	if bg then t.BackgroundColor3 = bg end
+	t.TextColor3, t.Text, t.TextSize = color, tostring(text), ts
+	t.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	t.TextXAlignment = align or Enum.TextXAlignment.Center
+	t.TextWrapped = true
+	t.ZIndex = 5
+	t.Parent = parent
+	return bg and corner(t, 6) or t
+end
+
+local function btn(parent, size, pos, bg, text, ts)
+	local b = Instance.new("TextButton")
+	b.Size, b.Position, b.BackgroundColor3 = size, pos, bg
+	b.Text, b.TextColor3, b.TextSize = tostring(text), Color3.fromRGB(255, 255, 255), ts
+	b.Font = Enum.Font.GothamBold
+	b.TextWrapped = true
+	b.ZIndex = 6
+	b.Parent = parent
+	return corner(b, 7)
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CombinedWaveAutoPlaceUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 1005
+ScreenGui.Parent = guiParent
+
+local fullSize, miniSize = UDim2.new(0, 336, 0, 466), UDim2.new(0, 336, 0, 38)
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = fullSize
+MainFrame.Position = UDim2.new(0.5, -168, 0.5, -233)
+MainFrame.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active, MainFrame.Draggable, MainFrame.ZIndex = true, true, 2
+MainFrame.Parent = ScreenGui
+corner(MainFrame, 10)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = MainFrame
+
+local function updateMobileScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	local minDim = math.min(vp.X, vp.Y)
+	local scale = math.clamp(minDim / 540, 0.85, 1.35)
+	if vp.X < 650 then
+		scale = math.clamp(vp.X / 390, 0.85, 1.25)
+	end
+	uiScale.Scale = scale
+end
+updateMobileScale()
+if Camera then
+	Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateMobileScale)
+end
+
+lbl(MainFrame, UDim2.new(1, -76, 0, 34), UDim2.new(0, 12, 0, 2), nil, Color3.new(1, 1, 1), "Wave & Auto Place", 15, true, Enum.TextXAlignment.Left)
+local MiniBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -64, 0, 5), Color3.fromRGB(65, 75, 95), "-", 15)
+local CloseBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -32, 0, 5), Color3.fromRGB(185, 55, 55), "X", 13)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Size, BodyFrame.Position = UDim2.new(1, 0, 1, -36), UDim2.new(0, 0, 0, 36)
+BodyFrame.BackgroundTransparency, BodyFrame.ZIndex = 1, 3
+BodyFrame.Parent = MainFrame
+
+local WaveLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 22), UDim2.new(0.04, 0, 0.005, 0), Color3.fromRGB(18, 18, 24), Color3.fromRGB(255, 215, 80), "WAVE: -", 13, true)
+local DiamondLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 22), UDim2.new(0.04, 0, 0.060, 0), Color3.fromRGB(16, 32, 38), Color3.fromRGB(115, 240, 220), "Diamond: - (+0)", 13, true)
+local ZombieTimeLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 18), UDim2.new(0.04, 0, 0.115, 0), nil, Color3.fromRGB(160, 215, 255), "Zombie: - | Waktu: -", 12, false)
+local HpInfoLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 18), UDim2.new(0.04, 0, 0.158, 0), nil, Color3.fromRGB(150, 235, 165), "HP: Mencari HpBar...", 12, true)
+local CountLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 18), UDim2.new(0.04, 0, 0.201, 0), nil, Color3.fromRGB(215, 215, 225), "P3:0x P2:0x P1:0x | Gun:0/8", 12, false)
+
+local P1ModeBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.252, 0), Color3.fromRGB(50, 125, 110), "Place(1) Mode: HP <70%", 12)
+local P2AutoBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.315, 0), Color3.fromRGB(50, 175, 85), "Auto Place(2) Terus: ON", 12)
+local P3TimingBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.378, 0), Color3.fromRGB(65, 115, 145), "Place(3) Timing: PAS LEDAKAN", 12)
+local SkillModeBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.441, 0), Color3.fromRGB(55, 95, 155), "Frost Zone -> Place(3): ALL WAVE", 12)
+
+local SkipWaveBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.504, 0), Color3.fromRGB(50, 175, 85), "Auto Skip Wave: ON", 12)
+local UpgSeqBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 25), UDim2.new(0.04, 0, 0.567, 0), Color3.fromRGB(50, 175, 85), "Auto Upgrade (Gun -> HP): ON", 12)
+
+local GunMaxBtn = btn(BodyFrame, UDim2.new(0.58, 0, 0, 23), UDim2.new(0.04, 0, 0.630, 0), Color3.fromRGB(65, 85, 115), "Gun: 0/8", 12)
+local ResetGunBtn = btn(BodyFrame, UDim2.new(0.32, 0, 0, 23), UDim2.new(0.64, 0, 0.630, 0), Color3.fromRGB(75, 75, 85), "Reset Gun", 12)
+
+local ToggleButton = btn(BodyFrame, UDim2.new(0.92, 0, 0, 36), UDim2.new(0.04, 0, 0.702, 0), Color3.fromRGB(50, 175, 85), "Auto Place: ON", 14)
+
+local function parseCompactNumber(raw)
+	if typeof(raw) ~= "string" then return nil end
+	local cleaned = string.gsub(string.gsub(raw, ",", ""), "%s+", "")
+	local numPart, suffix = string.match(cleaned, "^([%+%-]?%d+%.?%d*)([kKmMbB]?)$")
+	local n = tonumber(numPart)
+	if not n then return nil end
+	local mult = ({ k = 1e3, m = 1e6, b = 1e9 })[string.lower(suffix or "")] or 1
+	return n * mult
+end
+
+local function parseNumber(str)
+	if typeof(str) ~= "string" then return nil end
+	local cleaned = string.gsub(str, "[,%s]", "")
+	return tonumber(cleaned) or tonumber(string.match(cleaned, "^[%+%-]?%d+%.?%d*$"))
+end
+
+local function isGunMaxed()
+	return manualGunMaxed or gunDamageMaxedDetected or (gunUpgradeCount >= GUN_MAX_UPGRADES)
+end
+
+local function updateCountDisplay()
+	local skipTag = not autoSkipWave and "Skip:OFF"
+		or ((skippingTextDetectedNow or (os.clock() - lastSkippingSeenClock) < SKIPPING_STATE_HOLD) and "Skip:SKIPPING"
+		or (skipUiDetectedNow and "Skip:UI" or "Skip:WAIT"))
+
+	local upgTag = not autoUpgradeGunToHp and string.format("Gun:%d/%d", gunUpgradeCount, GUN_MAX_UPGRADES)
+		or (not isGunMaxed() and string.format("Gun:%d/%d", gunUpgradeCount, GUN_MAX_UPGRADES)
+		or (healthMaxedDetected and "HP:MAX" or "Upg:HP"))
+
+	local nextText = string.format("P3:%dx P2:%dx P1:%dx | %s | %s", triggerCount3, triggerCount2, triggerCount1, skipTag, upgTag)
+	if nextText ~= lastCountText then
+		lastCountText = nextText
+		CountLabel.Text = nextText
+	end
+end
+
+local function syncUI()
+	BodyFrame.Visible = not isMinimized
+	MainFrame.Size = isMinimized and miniSize or fullSize
+	MiniBtn.Text = isMinimized and "+" or "-"
+
+	P1ModeBtn.BackgroundColor3 = place1AfterImmuneMode and Color3.fromRGB(145, 95, 45) or Color3.fromRGB(50, 125, 110)
+	P1ModeBtn.Text = place1AfterImmuneMode and "Place(1) Mode: <FULL AFTER IMMUNE" or string.format("Place(1) Mode: HP <%d%%", HP_PLACE1_THRESHOLD)
+
+	P2AutoBtn.BackgroundColor3 = autoPlace2 and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	P2AutoBtn.Text = autoPlace2 and "Auto Place(2) Terus: ON" or "Auto Place(2) Terus: OFF"
+
+	P3TimingBtn.BackgroundColor3 = preBlastMode and Color3.fromRGB(120, 80, 150) or Color3.fromRGB(65, 115, 145)
+	P3TimingBtn.Text = preBlastMode and "Place(3) Timing: SEBELUM LEDAKAN" or "Place(3) Timing: PAS LEDAKAN"
+
+	SkillModeBtn.BackgroundColor3 = skillAnyWave and Color3.fromRGB(55, 95, 155) or Color3.fromRGB(125, 85, 35)
+	SkillModeBtn.Text = skillAnyWave and "Frost Zone -> Place(3): ALL WAVE" or "Frost Zone -> Place(3): WAVE 100+"
+
+	SkipWaveBtn.BackgroundColor3 = autoSkipWave and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	SkipWaveBtn.Text = autoSkipWave and "Auto Skip Wave: ON" or "Auto Skip Wave: OFF"
+
+	UpgSeqBtn.BackgroundColor3 = autoUpgradeGunToHp and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	UpgSeqBtn.Text = autoUpgradeGunToHp and "Auto Upgrade (Gun -> HP): ON" or "Auto Upgrade (Gun -> HP): OFF"
+
+	if manualGunMaxed then
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(145, 95, 45)
+		GunMaxBtn.Text = "Gun MAX: FORCED"
+	elseif gunDamageMaxedDetected or isGunMaxed() then
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 195)
+		GunMaxBtn.Text = gunDamageMaxedDetected and "Gun MAX (INFO)" or string.format("Gun MAX (%d/%d)", gunUpgradeCount, GUN_MAX_UPGRADES)
+	else
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 115)
+		GunMaxBtn.Text = string.format("Gun: %d/%d", gunUpgradeCount, GUN_MAX_UPGRADES)
+	end
+
+	ToggleButton.BackgroundColor3 = isEnabled and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(190, 55, 55)
+	ToggleButton.Text = isEnabled and "Auto Place: ON" or "Auto Place: OFF"
+	updateCountDisplay()
+end
+
+local function checkMaxedText(raw)
+	if typeof(raw) ~= "string" or raw == "" then return false end
+	local low = string.lower(raw)
+	local changed = false
+	if not gunDamageMaxedDetected and string.find(low, "gun damage is maxed out", 1, true) then
+		gunDamageMaxedDetected, pendingGunBuyCheck, changed = true, false, true
+	end
+	if not healthMaxedDetected and string.find(low, "health is maxed out", 1, true) then
+		healthMaxedDetected, changed = true, true
+	end
+	if changed then syncUI() end
+	return changed
+end
+
+local function refreshMaxedInfo(nowClock)
+	if gunDamageMaxedDetected and healthMaxedDetected then return true end
+	if nowClock and (nowClock - lastMaxedScanTick) < MAXED_SCAN_INTERVAL then return false end
+	if nowClock then lastMaxedScanTick = nowClock end
+	local found = false
+	for _, desc in ipairs(PlayerGui:GetDescendants()) do
+		if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			if checkMaxedText(desc.Text) then found = true end
+		elseif desc:IsA("StringValue") and checkMaxedText(desc.Value) then
+			found = true
+		end
+	end
+	return found
+end
+
+local function updateDiamondDisplay(rawText)
+	local val = parseNumber(tostring(rawText or ""))
+	if val == nil then
+		DiamondLabel.Text = "Diamond: -"
+		return
+	end
+	if typeof(lastDiamond) == "number" and val ~= lastDiamond then
+		local diff = val - lastDiamond
+		DiamondLabel.Text = string.format("Diamond: %s (%+d)", tostring(val), diff)
+		DiamondLabel.TextColor3 = diff >= 0 and Color3.fromRGB(115, 240, 220) or Color3.fromRGB(245, 130, 130)
+		if pendingGunBuyCheck and diff < 0 and not isGunMaxed() then
+			pendingGunBuyCheck = false
+			gunUpgradeCount = math.min(GUN_MAX_UPGRADES, gunUpgradeCount + 1)
+			syncUI()
+		end
+	else
+		DiamondLabel.Text = string.format("Diamond: %s", tostring(val))
+		DiamondLabel.TextColor3 = Color3.fromRGB(115, 240, 220)
+	end
+	lastDiamond = val
+end
+
+local function getRequestRemote()
+	local remotes = RS:FindFirstChild("Remotes")
+	local req = remotes and remotes:FindFirstChild("Request")
+	return (req and req:IsA("RemoteEvent")) and req or RS:FindFirstChild("Request", true)
+end
+
+local function fireRemote(...)
+	local req = getRequestRemote()
+	if not req then return false end
+	local args = { ... }
+	pcall(function() req:FireServer(table.unpack(args)) end)
+	return true
+end
+
+local function isGuiVisible(inst)
+	local cur = inst
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function stepAutoSkipWave(nowClock)
+	if (nowClock - lastUiScanTick) >= UI_SCAN_INTERVAL then
+		lastUiScanTick = nowClock
+		local foundSkipping, foundSkipUi = false, false
+		for _, desc in ipairs(PlayerGui:GetDescendants()) do
+			if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local low = string.lower(tostring(desc.Text or ""))
+				if low ~= "" then
+					if string.find(low, "skipping", 1, true) then
+						foundSkipping, lastSkippingSeenClock = true, nowClock
+					elseif string.find(low, "skip", 1, true) and isGuiVisible(desc) then
+						foundSkipUi = true
+					end
+				end
+			elseif desc:IsA("GuiObject") and isGuiVisible(desc) then
+				local lowName = string.lower(desc.Name)
+				if string.find(lowName, "skipping", 1, true) then
+					foundSkipping, lastSkippingSeenClock = true, nowClock
+				elseif string.find(lowName, "skip", 1, true) then
+					foundSkipUi = true
+				end
+			end
+		end
+		skipUiDetectedNow, skippingTextDetectedNow = foundSkipUi, foundSkipping
+	end
+
+	if not autoSkipWave then
+		updateCountDisplay()
+		return
+	end
+	if skippingTextDetectedNow or ((nowClock - lastSkippingSeenClock) < SKIPPING_STATE_HOLD) then
+		updateCountDisplay()
+		return
+	end
+	if skipUiDetectedNow and (nowClock - lastSkipWaveTick) >= SKIP_WAVE_INTERVAL then
+		lastSkipWaveTick = nowClock
+		fireRemote("SkipWave")
+	end
+	updateCountDisplay()
+end
+
+local function stepAutoUpgradeGunToHp(nowClock)
+	if not autoUpgradeGunToHp or (nowClock - lastUpgradeTick) < UPGRADE_INTERVAL then return end
+	lastUpgradeTick = nowClock
+	refreshMaxedInfo(nowClock)
+
+	if not isGunMaxed() then
+		local diamondBefore = lastDiamond
+		pendingGunBuyCheck = true
+		fireRemote("Buy", "Gun")
+		task.delay(0.14, function()
+			if not ScreenGui.Parent or not autoUpgradeGunToHp or isGunMaxed() then
+				pendingGunBuyCheck = false
+				return
+			end
+			refreshMaxedInfo(os.clock())
+			if isGunMaxed() then
+				pendingGunBuyCheck = false
+				return
+			end
+			if pendingGunBuyCheck and typeof(diamondBefore) == "number" and typeof(lastDiamond) == "number" and lastDiamond < diamondBefore then
+				pendingGunBuyCheck = false
+				gunUpgradeCount = math.min(GUN_MAX_UPGRADES, gunUpgradeCount + 1)
+				syncUI()
+			else
+				pendingGunBuyCheck = false
+			end
+		end)
+	elseif not healthMaxedDetected then
+		pendingGunBuyCheck = false
+		fireRemote("Buy", "Health")
+		syncUI()
+	else
+		pendingGunBuyCheck = false
+		updateCountDisplay()
+	end
+end
+
+local function scanImmune(root)
+	if not root then return false end
+	for attrName, attrVal in pairs(root:GetAttributes()) do
+		local low = string.lower(tostring(attrName))
+		if string.find(low, "immun", 1, true) or string.find(low, "invuln", 1, true) or string.find(low, "frostshield", 1, true) or string.find(low, "place3", 1, true) then
+			if (typeof(attrVal) == "boolean" and attrVal) or (typeof(attrVal) == "number" and attrVal > 0) then return true end
+		end
+	end
+	for _, desc in ipairs(root:GetDescendants()) do
+		if desc:IsA("ForceField") then return true end
+		local low = string.lower(desc.Name)
+		if string.find(low, "immun", 1, true) or string.find(low, "invuln", 1, true) or string.find(low, "frostshield", 1, true) or string.find(low, "place3", 1, true) then
+			if desc:IsA("BoolValue") and desc.Value then return true end
+			if (desc:IsA("NumberValue") or desc:IsA("IntValue")) and desc.Value > 0 then return true end
+			if desc:IsA("GuiObject") and desc.Visible then return true end
+		end
+	end
+	return false
+end
+
+local function updateImmune(nowClock)
+	if lastPlace3FireClock == -math.huge then
+		immuneCurrentlyActive, immuneStatusTag = false, "WAIT"
+		return
+	end
+	if (nowClock - lastImmuneScanTick) < IMMUNE_SCAN_INTERVAL then return end
+	lastImmuneScanTick = nowClock
+
+	if scanImmune(LocalPlayer.Character) then
+		immuneCurrentlyActive, immuneEndedClock, immuneStatusTag = true, nil, "ACT"
+	elseif immuneCurrentlyActive then
+		immuneCurrentlyActive, immuneEndedClock, immuneStatusTag = false, nowClock, "DONE"
+		updateCountDisplay()
+	elseif immuneEndedClock ~= nil or (nowClock - lastPlace3FireClock) >= IMMUNE_DURATION then
+		immuneStatusTag = "DONE"
+	else
+		immuneStatusTag = "PROG"
+	end
+end
+
+local function shouldPlace1(curHP, maxHP, nowClock)
+	if not isEnabled or typeof(curHP) ~= "number" or typeof(maxHP) ~= "number" or curHP <= 0 or maxHP <= 0 then
+		return false
+	end
+	if place1AfterImmuneMode then
+		updateImmune(nowClock)
+		if immuneCurrentlyActive then return false end
+		local expired = (immuneEndedClock ~= nil and nowClock >= immuneEndedClock) or ((nowClock - lastPlace3FireClock) >= IMMUNE_DURATION)
+		return expired and (curHP < maxHP)
+	end
+	return ((curHP / maxHP) * 100) < HP_PLACE1_THRESHOLD
+end
+
+local function firePlace(slot)
+	if not fireRemote("Place", slot) then return false end
+	if slot == 3 then
+		triggerCount3 += 1
+		immuneCurrentlyActive, immuneEndedClock, immuneStatusTag = false, nil, "PROG"
+	elseif slot == 2 then
+		triggerCount2 += 1
+	elseif slot == 1 then
+		triggerCount1 += 1
+	end
+	updateCountDisplay()
+	return true
+end
+
+local function canFrost() return isEnabled and (skillAnyWave or currentWave >= 100) end
+local function place3Ready(nowClock) return (nowClock - lastPlace3FireClock) >= PLACE3_COOLDOWN end
+
+local function triggerPlace3Once()
+	local now = os.clock()
+	if not canFrost() or sessionFiredPlace3 or not place3Ready(now) then return false end
+	sessionFiredPlace3, lastPlace3FireClock = true, now
+	if not firePlace(3) then
+		sessionFiredPlace3 = false
+		return false
+	end
+	sessionEndClock = math.max(sessionEndClock, now + 1.5)
+	return true
+end
+
+local function isFrostColor(c)
+	if typeof(c) ~= "Color3" then return true end
+	return math.abs(math.floor(c.R * 255 + 0.5) - 150) <= 25
+		and math.abs(math.floor(c.G * 255 + 0.5) - 210) <= 25
+		and math.abs(math.floor(c.B * 255 + 0.5) - 255) <= 25
+end
+
+local function schedulePlace3(mySession, blastClock)
+	sessionFirstBlastClock = blastClock
+	local lead = preBlastMode and LEAD_SEBELUM_LEDAKAN or LEAD_PAS_LEDAKAN
+	local fireAt = math.max(sessionStartClock + 0.015, blastClock - lead)
+	task.delay(math.max(0, fireAt - os.clock()), function()
+		if mySession ~= activeSessionId or sessionFiredPlace3 or not canFrost() then return end
+		local execNow = os.clock()
+		if execNow <= (sessionFirstBlastClock + 0.18) and place3Ready(execNow) then
+			triggerPlace3Once()
+		end
+	end)
+end
+
+local function onFrostZone(payload)
+	if not canFrost() then return end
+	local now = os.clock()
+	if sessionFiredPlace3 and now <= sessionEndClock then return end
+	local delay = tonumber(payload.delay) or 1.1
+	if delay <= 0.12 then delay = 0.25 end
+	local blastClock = now + delay
+	local dmg = tonumber(payload.damage or payload.dmg or payload.power) or 0
+
+	if activeSessionId == 0 or now > (sessionEndClock + 0.35) then
+		sessionId += 1
+		activeSessionId, sessionStartClock = sessionId, now
+		sessionFiredPlace3, sessionEndClock = false, blastClock
+		schedulePlace3(activeSessionId, blastClock)
+	elseif blastClock > sessionEndClock then
+		sessionEndClock = blastClock
+	end
+
+	if dmg > HIGH_DMG_THRESHOLD and place3Ready(now) then
+		triggerPlace3Once()
+	end
+end
+
+local function parseHP(text)
+	if typeof(text) ~= "string" then return nil, nil, nil end
+	local a, b = string.match(text, "([%d%.,]+[kKmMbB]?)%s*/%s*([%d%.,]+[kKmMbB]?)")
+	local cur, max = parseCompactNumber(a), parseCompactNumber(b)
+	if cur and max and max > 0 then return cur, max, (cur / max) * 100 end
+	local pct = tonumber(string.match(text, "(%d+%.?%d*)%s*%%"))
+	return pct and (pct .. "" and pct), pct and 100, pct
+end
+
+local function parseWaveText(text)
+	if not text or text == "" then return end
+	local w = tonumber(string.match(string.upper(text), "WAVE%s*(%d+)"))
+	if w then
+		if w ~= currentWave then
+			currentWave = w
+			WaveLabel.Text = string.format("WAVE: %d", currentWave)
+			updateCountDisplay()
+		end
+		return
+	end
+	local z = string.match(string.lower(text), "(%d+)%s*zombie")
+	local tm = string.match(text, "(%d%d:%d%d)")
+	ZombieTimeLabel.Text = (z or tm) and string.format("Zombie: %s | Waktu: %s", z or "-", tm or "-") or ("Status: " .. text)
+end
+
+local function disconnectAll()
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end) end
+	end
+	table.clear(connections)
+end
+
+local function resetMatchState()
+	local now = os.clock()
+	if (now - lastReplayResetClock) < 0.8 then return end
+	lastReplayResetClock = now
+
+	currentWave, lastHP, lastMaxHP = 0, nil, nil
+	triggerCount3, triggerCount2, triggerCount1 = 0, 0, 0
+	lastPlace3FireClock = -math.huge
+	activeSessionId, sessionFiredPlace3, sessionEndClock = 0, false, 0
+	immuneCurrentlyActive, immuneEndedClock, immuneStatusTag = false, nil, "WAIT"
+	lastSkipWaveTick, lastSkippingSeenClock = 0, -math.huge
+	skipUiDetectedNow, skippingTextDetectedNow = false, false
+	lastPlace2Tick, lastUpgradeTick, gunUpgradeCount, pendingGunBuyCheck = 0, 0, 0, false
+	gunDamageMaxedDetected, healthMaxedDetected, manualGunMaxed = false, false, false
+	WaveLabel.Text, HpInfoLabel.Text = "WAVE: -", "HP: Mencari HpBar..."
+	syncUI()
+end
+
+local function connectHudAndRemotes()
+	disconnectAll()
+
+	table.insert(connections, RunService.Heartbeat:Connect(function()
+		if not ScreenGui.Parent then return end
+		local now = os.clock()
+
+		if autoPlace2 and (now - lastPlace2Tick) >= PLACE2_INTERVAL then
+			lastPlace2Tick = now
+			firePlace(2)
+		end
+
+		stepAutoUpgradeGunToHp(now)
+		stepAutoSkipWave(now)
+
+		if isEnabled then
+			if shouldPlace1(lastHP, lastMaxHP, now) then
+				firePlace(1)
+			elseif lastPlace3FireClock ~= -math.huge then
+				local prev = immuneStatusTag
+				updateImmune(now)
+				if prev ~= immuneStatusTag then updateCountDisplay() end
+			end
+		end
+	end))
+
+	local hud = PlayerGui:FindFirstChild("Hud")
+	local hudRoot = hud and hud:FindFirstChild("HudRoot")
+	if hudRoot then
+		local wallet = hudRoot:FindFirstChild("Wallet")
+		local wLbl = wallet and wallet:FindFirstChild("TextLabel", true)
+		if wLbl and wLbl:IsA("TextLabel") then
+			updateDiamondDisplay(wLbl.Text)
+			table.insert(connections, wLbl:GetPropertyChangedSignal("Text"):Connect(function() updateDiamondDisplay(wLbl.Text) end))
+		end
+
+		for _, n in ipairs({ "WaveCard", "Frame" }) do
+			local c = hudRoot:FindFirstChild(n)
+			local tLbl = c and c:FindFirstChild("TextLabel")
+			if tLbl and tLbl:IsA("TextLabel") then
+				parseWaveText(tLbl.Text)
+				table.insert(connections, tLbl:GetPropertyChangedSignal("Text"):Connect(function() parseWaveText(tLbl.Text) end))
+			end
+		end
+
+		local hpBar = hudRoot:FindFirstChild("HpBar")
+		local hpLbl = hpBar and hpBar:FindFirstChild("TextLabel", true)
+		if hpLbl and hpLbl:IsA("TextLabel") then
+			local function onHpChange()
+				local cur, max, pct = parseHP(hpLbl.Text)
+				lastHP, lastMaxHP = cur, max
+				HpInfoLabel.Text = (cur and max and pct) and string.format("HP: %.0f/%.0f (%.1f%%)", cur, max, pct) or ("HP: " .. tostring(hpLbl.Text))
+				if shouldPlace1(cur, max, os.clock()) then firePlace(1) end
+			end
+			onHpChange()
+			table.insert(connections, hpLbl:GetPropertyChangedSignal("Text"):Connect(onHpChange))
+		end
+	end
+
+	for _, obj in ipairs(RS:GetDescendants()) do
+		if obj:IsA("RemoteEvent") and obj.Name == "MatchEvents" then
+			table.insert(connections, obj.OnClientEvent:Connect(function(eventList)
+				if typeof(eventList) == "table" then
+					for _, ev in ipairs(eventList) do
+						if typeof(ev) == "table" and ev[1] == "Zone" and typeof(ev[2]) == "table" and ev[2].enemy == true and isFrostColor(ev[2].color) then
+							onFrostZone(ev[2])
+						end
+					end
+				end
+			end))
+		end
+	end
+end
+
+MiniBtn.MouseButton1Click:Connect(function() isMinimized = not isMinimized; syncUI() end)
+P1ModeBtn.MouseButton1Click:Connect(function() place1AfterImmuneMode = not place1AfterImmuneMode; syncUI() end)
+P2AutoBtn.MouseButton1Click:Connect(function() autoPlace2 = not autoPlace2; syncUI() end)
+P3TimingBtn.MouseButton1Click:Connect(function() preBlastMode = not preBlastMode; syncUI() end)
+SkillModeBtn.MouseButton1Click:Connect(function() skillAnyWave = not skillAnyWave; syncUI() end)
+SkipWaveBtn.MouseButton1Click:Connect(function() autoSkipWave = not autoSkipWave; if autoSkipWave then lastSkipWaveTick = 0 end; syncUI() end)
+UpgSeqBtn.MouseButton1Click:Connect(function() autoUpgradeGunToHp = not autoUpgradeGunToHp; if autoUpgradeGunToHp then lastUpgradeTick, pendingGunBuyCheck = 0, false; refreshMaxedInfo(os.clock()) end; syncUI() end)
+GunMaxBtn.MouseButton1Click:Connect(function() manualGunMaxed = not manualGunMaxed; pendingGunBuyCheck = false; syncUI() end)
+ResetGunBtn.MouseButton1Click:Connect(function()
+	manualGunMaxed, gunDamageMaxedDetected, healthMaxedDetected = false, false, false
+	gunUpgradeCount, lastUpgradeTick, pendingGunBuyCheck = 0, 0, false
+	syncUI()
+end)
+ToggleButton.MouseButton1Click:Connect(function() isEnabled = not isEnabled; syncUI() end)
+CloseBtn.MouseButton1Click:Connect(function() disconnectAll(); ScreenGui:Destroy() end)
+
+PlayerGui.DescendantAdded:Connect(function(desc)
+	if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+		checkMaxedText(desc.Text)
+		if string.find(string.lower(tostring(desc.Text or "")), "skipping", 1, true) then
+			lastSkippingSeenClock, skippingTextDetectedNow = os.clock(), true
+			updateCountDisplay()
+		end
+	elseif desc:IsA("StringValue") then
+		checkMaxedText(desc.Value)
+	end
+
+	if desc.Name == "Hud" then
+		task.wait(0.25)
+		if ScreenGui.Parent then resetMatchState(); connectHudAndRemotes() end
+	elseif desc.Name == "HpBar" or desc.Name == "WaveCard" or desc.Name == "Wallet" then
+		task.wait(0.15)
+		if ScreenGui.Parent then connectHudAndRemotes() end
+	end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	if ScreenGui.Parent then resetMatchState(); connectHudAndRemotes() end
+end)
+
+syncUI()
+connectHudAndRemotes()
