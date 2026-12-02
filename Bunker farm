@@ -1,0 +1,705 @@
+local Players, RS, CoreGui, RunService =
+	game:GetService("Players"),
+	game:GetService("ReplicatedStorage"),
+	game:GetService("CoreGui"),
+	game:GetService("RunService")
+
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+	and game:GetService("VirtualInputManager") or nil
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Auto ON langsung saat dijalankan
+local isEnabled = true
+local isMinimized = false
+local autoSkipWave = true
+local autoUpgradeGunToHp = true
+local autoBunker = true
+local autoDrone = true
+
+local manualGunMaxed = false
+local gunDamageMaxedDetected = false
+local healthMaxedDetected = false
+
+local currentWave, lastDiamond, connections = 0, nil, {}
+local triggerBunker, triggerDrone, gunBuyAttempts = 0, 0, 0
+
+local SKIP_WAVE_INTERVAL = 0.85
+local SKIPPING_STATE_HOLD = 1.2
+local UI_SCAN_INTERVAL = 0.30
+local WORLD_SCAN_INTERVAL = 0.35
+local UPGRADE_INTERVAL = 0.30
+local MAXED_SCAN_INTERVAL = 0.35
+
+local BUNKER_PLACE_COOLDOWN = 2.0
+local BUNKER_ENTER_INTERVAL = 0.35
+local BUNKER_MAX_STOCK = 3
+local DRONE_MAX_ACTIVE = 5
+local DRONE_PLACE_INTERVAL = 0.75
+
+local lastSkipWaveTick, lastSkippingSeenClock = 0, -math.huge
+local lastUiScanTick, lastWorldScanTick, lastUpgradeTick, lastMaxedScanTick = 0, 0, 0, 0
+local lastBunkerPlaceTick, lastBunkerEnterTick, lastDronePlaceTick = 0, 0, 0
+local skipUiDetectedNow, skippingTextDetectedNow = false, false
+local lastCountText = ""
+local lastReplayResetClock = 0
+
+-- Pelacakan Bunker & Drone
+local activeBunkerObj = nil
+local lastBunkerSpot = nil
+local bunkerPlacedCount = 0
+local bunkerStateText = "PASANG"
+local activeDroneCount = 0
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then return hui end
+	end
+	return CoreGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ CoreGui, PlayerGui, guiParent }) do
+	local old = p and p:FindFirstChild("BunkerDroneAutoUI")
+	if old then pcall(function() old:Destroy() end) end
+end
+
+local function corner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+	return inst
+end
+
+local function lbl(parent, size, pos, bg, color, text, ts, bold, align)
+	local t = Instance.new("TextLabel")
+	t.Size, t.Position = size, pos
+	t.BackgroundTransparency = bg and 0 or 1
+	if bg then t.BackgroundColor3 = bg end
+	t.TextColor3, t.Text, t.TextSize = color, tostring(text), ts
+	t.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	t.TextXAlignment = align or Enum.TextXAlignment.Center
+	t.TextWrapped = true
+	t.ZIndex = 5
+	t.Parent = parent
+	return bg and corner(t, 6) or t
+end
+
+local function btn(parent, size, pos, bg, text, ts)
+	local b = Instance.new("TextButton")
+	b.Size, b.Position, b.BackgroundColor3 = size, pos, bg
+	b.Text, b.TextColor3, b.TextSize = tostring(text), Color3.fromRGB(255, 255, 255), ts
+	b.Font = Enum.Font.GothamBold
+	b.TextWrapped = true
+	b.ZIndex = 6
+	b.Parent = parent
+	return corner(b, 7)
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BunkerDroneAutoUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 1005
+ScreenGui.Parent = guiParent
+
+local fullSize, miniSize = UDim2.new(0, 336, 0, 412), UDim2.new(0, 336, 0, 38)
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = fullSize
+MainFrame.Position = UDim2.new(0.5, -168, 0.5, -206)
+MainFrame.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active, MainFrame.Draggable, MainFrame.ZIndex = true, true, 2
+MainFrame.Parent = ScreenGui
+corner(MainFrame, 10)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = MainFrame
+
+local function updateMobileScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	local minDim = math.min(vp.X, vp.Y)
+	local scale = math.clamp(minDim / 540, 0.85, 1.35)
+	if vp.X < 650 then
+		scale = math.clamp(vp.X / 390, 0.85, 1.25)
+	end
+	uiScale.Scale = scale
+end
+updateMobileScale()
+if Camera then
+	Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateMobileScale)
+end
+
+lbl(MainFrame, UDim2.new(1, -76, 0, 34), UDim2.new(0, 12, 0, 2), nil, Color3.new(1, 1, 1), "Auto Bunker & Drone", 15, true, Enum.TextXAlignment.Left)
+local MiniBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -64, 0, 5), Color3.fromRGB(65, 75, 95), "-", 15)
+local CloseBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -32, 0, 5), Color3.fromRGB(185, 55, 55), "X", 13)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Size, BodyFrame.Position = UDim2.new(1, 0, 1, -36), UDim2.new(0, 0, 0, 36)
+BodyFrame.BackgroundTransparency, BodyFrame.ZIndex = 1, 3
+BodyFrame.Parent = MainFrame
+
+local WaveLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 22), UDim2.new(0.04, 0, 0.006, 0), Color3.fromRGB(18, 18, 24), Color3.fromRGB(255, 215, 80), "WAVE: -", 13, true)
+local DiamondLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 22), UDim2.new(0.04, 0, 0.070, 0), Color3.fromRGB(16, 32, 38), Color3.fromRGB(115, 240, 220), "Diamond: - (+0)", 13, true)
+local BunkerStatusLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 20), UDim2.new(0.04, 0, 0.136, 0), nil, Color3.fromRGB(150, 235, 165), "Bunker: PASANG | Drone: 0/5", 12, true)
+local CountLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 18), UDim2.new(0.04, 0, 0.194, 0), nil, Color3.fromRGB(215, 215, 225), "Bunker:0x Drone:0x | Skip:WAIT | Gun:WAIT MAX", 12, false)
+
+local BunkerBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.258, 0), Color3.fromRGB(50, 175, 85), "Auto Bunker Place(1) & Enter: ON", 12)
+local DroneBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.344, 0), Color3.fromRGB(50, 175, 85), "Auto Drone Place(3) Max 5: ON", 12)
+local SkipWaveBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.430, 0), Color3.fromRGB(50, 175, 85), "Auto Skip Wave: ON", 12)
+local UpgSeqBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.516, 0), Color3.fromRGB(50, 175, 85), "Auto Upgrade (Gun -> HP): ON", 12)
+
+local GunMaxBtn = btn(BodyFrame, UDim2.new(0.58, 0, 0, 25), UDim2.new(0.04, 0, 0.604, 0), Color3.fromRGB(65, 85, 115), "Force Gun MAX", 12)
+local ResetBtn = btn(BodyFrame, UDim2.new(0.32, 0, 0, 25), UDim2.new(0.64, 0, 0.604, 0), Color3.fromRGB(75, 75, 85), "Reset", 12)
+
+local ToggleButton = btn(BodyFrame, UDim2.new(0.92, 0, 0, 38), UDim2.new(0.04, 0, 0.692, 0), Color3.fromRGB(50, 175, 85), "Master Auto: ON", 14)
+
+local function parseNumber(str)
+	if typeof(str) ~= "string" then return nil end
+	local cleaned = string.gsub(str, "[,%s]", "")
+	return tonumber(cleaned) or tonumber(string.match(cleaned, "^[%+%-]?%d+%.?%d*$"))
+end
+
+-- Senjata hanya dianggap mentok jika terdeteksi "gun damage is maxed out" atau dipaksa manual
+local function isGunMaxed()
+	return manualGunMaxed or gunDamageMaxedDetected
+end
+
+local function updateCountDisplay()
+	local skipTag = not autoSkipWave and "Skip:OFF"
+		or ((skippingTextDetectedNow or (os.clock() - lastSkippingSeenClock) < SKIPPING_STATE_HOLD) and "Skip:SKIPPING"
+		or (skipUiDetectedNow and "Skip:UI" or "Skip:WAIT"))
+
+	local upgTag
+	if not autoUpgradeGunToHp then
+		upgTag = "Upg:OFF"
+	elseif not isGunMaxed() then
+		upgTag = string.format("Gun:WAIT MAX (%dx)", gunBuyAttempts)
+	elseif healthMaxedDetected then
+		upgTag = "HP:MAX"
+	else
+		upgTag = "Upg:HP"
+	end
+
+	BunkerStatusLabel.Text = string.format("Bunker: %s (%d/%d) | Drone: %d/%d", bunkerStateText, bunkerPlacedCount, BUNKER_MAX_STOCK, activeDroneCount, DRONE_MAX_ACTIVE)
+	if bunkerStateText == "EXIT BUNKER (AMAN)" then
+		BunkerStatusLabel.TextColor3 = Color3.fromRGB(115, 240, 220)
+	elseif bunkerStateText == "ENTER BUNKER" then
+		BunkerStatusLabel.TextColor3 = Color3.fromRGB(255, 215, 90)
+	else
+		BunkerStatusLabel.TextColor3 = Color3.fromRGB(165, 215, 255)
+	end
+
+	local nextText = string.format("Bunker:%dx Drone:%dx | %s | %s", triggerBunker, triggerDrone, skipTag, upgTag)
+	if nextText ~= lastCountText then
+		lastCountText = nextText
+		CountLabel.Text = nextText
+	end
+end
+
+local function syncUI()
+	BodyFrame.Visible = not isMinimized
+	MainFrame.Size = isMinimized and miniSize or fullSize
+	MiniBtn.Text = isMinimized and "+" or "-"
+
+	BunkerBtn.BackgroundColor3 = autoBunker and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	BunkerBtn.Text = autoBunker and "Auto Bunker Place(1) & Enter: ON" or "Auto Bunker Place(1) & Enter: OFF"
+
+	DroneBtn.BackgroundColor3 = autoDrone and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	DroneBtn.Text = autoDrone and "Auto Drone Place(3) Max 5: ON" or "Auto Drone Place(3) Max 5: OFF"
+
+	SkipWaveBtn.BackgroundColor3 = autoSkipWave and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	SkipWaveBtn.Text = autoSkipWave and "Auto Skip Wave: ON" or "Auto Skip Wave: OFF"
+
+	UpgSeqBtn.BackgroundColor3 = autoUpgradeGunToHp and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	UpgSeqBtn.Text = autoUpgradeGunToHp and "Auto Upgrade (Gun -> HP): ON" or "Auto Upgrade (Gun -> HP): OFF"
+
+	if manualGunMaxed then
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(145, 95, 45)
+		GunMaxBtn.Text = "Gun MAX: FORCED"
+	elseif gunDamageMaxedDetected then
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 195)
+		GunMaxBtn.Text = "Gun MAX: DETECTED"
+	else
+		GunMaxBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 115)
+		GunMaxBtn.Text = "Force Gun MAX"
+	end
+
+	ToggleButton.BackgroundColor3 = isEnabled and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(190, 55, 55)
+	ToggleButton.Text = isEnabled and "Master Auto: ON" or "Master Auto: OFF"
+	updateCountDisplay()
+end
+
+local function checkMaxedText(raw)
+	if typeof(raw) ~= "string" or raw == "" then return false end
+	local low = string.lower(raw)
+	local changed = false
+	if not gunDamageMaxedDetected and string.find(low, "gun damage is maxed out", 1, true) then
+		gunDamageMaxedDetected, changed = true, true
+	end
+	if not healthMaxedDetected and string.find(low, "health is maxed out", 1, true) then
+		healthMaxedDetected, changed = true, true
+	end
+	if changed then syncUI() end
+	return changed
+end
+
+local function refreshMaxedInfo(nowClock)
+	if gunDamageMaxedDetected and healthMaxedDetected then return true end
+	if nowClock and (nowClock - lastMaxedScanTick) < MAXED_SCAN_INTERVAL then return false end
+	if nowClock then lastMaxedScanTick = nowClock end
+	local found = false
+	for _, desc in ipairs(PlayerGui:GetDescendants()) do
+		if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+			if checkMaxedText(desc.Text) then found = true end
+		elseif desc:IsA("StringValue") and checkMaxedText(desc.Value) then
+			found = true
+		end
+	end
+	return found
+end
+
+local function updateDiamondDisplay(rawText)
+	local val = parseNumber(tostring(rawText or ""))
+	if val == nil then
+		DiamondLabel.Text = "Diamond: -"
+		return
+	end
+	if typeof(lastDiamond) == "number" and val ~= lastDiamond then
+		local diff = val - lastDiamond
+		DiamondLabel.Text = string.format("Diamond: %s (%+d)", tostring(val), diff)
+		DiamondLabel.TextColor3 = diff >= 0 and Color3.fromRGB(115, 240, 220) or Color3.fromRGB(245, 130, 130)
+	else
+		DiamondLabel.Text = string.format("Diamond: %s", tostring(val))
+		DiamondLabel.TextColor3 = Color3.fromRGB(115, 240, 220)
+	end
+	lastDiamond = val
+end
+
+local function getRequestRemote()
+	local remotes = RS:FindFirstChild("Remotes")
+	local req = remotes and remotes:FindFirstChild("Request")
+	return (req and req:IsA("RemoteEvent")) and req or RS:FindFirstChild("Request", true)
+end
+
+local function fireRemote(...)
+	local req = getRequestRemote()
+	if not req then return false end
+	local args = { ... }
+	pcall(function() req:FireServer(table.unpack(args)) end)
+	return true
+end
+
+local function isGuiVisible(inst)
+	local cur = inst
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+-- ==========================================
+-- 1. AUTO SKIP / SKIPPING WAVE
+-- ==========================================
+local function stepAutoSkipWave(nowClock)
+	if (nowClock - lastUiScanTick) >= UI_SCAN_INTERVAL then
+		lastUiScanTick = nowClock
+		local foundSkipping, foundSkipUi = false, false
+		for _, desc in ipairs(PlayerGui:GetDescendants()) do
+			if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local low = string.lower(tostring(desc.Text or ""))
+				if low ~= "" then
+					if string.find(low, "skipping", 1, true) then
+						foundSkipping, lastSkippingSeenClock = true, nowClock
+					elseif string.find(low, "skip", 1, true) and isGuiVisible(desc) then
+						foundSkipUi = true
+					end
+				end
+			elseif desc:IsA("GuiObject") and isGuiVisible(desc) then
+				local lowName = string.lower(desc.Name)
+				if string.find(lowName, "skipping", 1, true) then
+					foundSkipping, lastSkippingSeenClock = true, nowClock
+				elseif string.find(lowName, "skip", 1, true) then
+					foundSkipUi = true
+				end
+			end
+		end
+		skipUiDetectedNow, skippingTextDetectedNow = foundSkipUi, foundSkipping
+	end
+
+	if not autoSkipWave then
+		updateCountDisplay()
+		return
+	end
+	if skippingTextDetectedNow or ((nowClock - lastSkippingSeenClock) < SKIPPING_STATE_HOLD) then
+		updateCountDisplay()
+		return
+	end
+	if skipUiDetectedNow and (nowClock - lastSkipWaveTick) >= SKIP_WAVE_INTERVAL then
+		lastSkipWaveTick = nowClock
+		fireRemote("SkipWave")
+	end
+	updateCountDisplay()
+end
+
+-- ==========================================
+-- 2. AUTO UPGRADE GUN (SAMPAI MAX) -> HEALTH
+-- ==========================================
+local function stepAutoUpgradeGunToHp(nowClock)
+	if not autoUpgradeGunToHp or (nowClock - lastUpgradeTick) < UPGRADE_INTERVAL then return end
+	lastUpgradeTick = nowClock
+	refreshMaxedInfo(nowClock)
+
+	if not isGunMaxed() then
+		if fireRemote("Buy", "Gun") then
+			gunBuyAttempts += 1
+			updateCountDisplay()
+		end
+	elseif not healthMaxedDetected then
+		fireRemote("Buy", "Health")
+	else
+		updateCountDisplay()
+	end
+end
+
+-- ==========================================
+-- 3. DETEKSI BUNKER (ENTER / EXIT BUNKER) & DRONE (MAX 5)
+-- ==========================================
+local function isOwnedByLocalPlayer(inst)
+	if not inst then return false end
+	local myName = string.lower(LocalPlayer.Name)
+	local myId = LocalPlayer.UserId
+
+	for _, attrVal in pairs(inst:GetAttributes()) do
+		if attrVal == myId or string.lower(tostring(attrVal)) == myName then
+			return true
+		end
+	end
+
+	for _, child in ipairs(inst:GetChildren()) do
+		if child:IsA("ObjectValue") and child.Value == LocalPlayer then
+			return true
+		elseif child:IsA("IntValue") or child:IsA("NumberValue") then
+			if child.Value == myId then return true end
+		elseif child:IsA("StringValue") then
+			if string.lower(child.Value) == myName then return true end
+		end
+	end
+	return false
+end
+
+local function isObjectAlive(inst)
+	if not inst or not inst.Parent or not inst:IsDescendantOf(workspace) then
+		return false
+	end
+	local hum = inst:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	local hpVal = inst:FindFirstChild("Health") or inst:FindFirstChild("HP")
+	if hpVal and (hpVal:IsA("NumberValue") or hpVal:IsA("IntValue")) and hpVal.Value <= 0 then
+		return false
+	end
+	local attrHp = inst:GetAttribute("Health") or inst:GetAttribute("HP")
+	if typeof(attrHp) == "number" and attrHp <= 0 then
+		return false
+	end
+	return true
+end
+
+local function getObjectPosition(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart.Position end
+		local ok, pivot = pcall(function() return inst:GetPivot() end)
+		if ok and typeof(pivot) == "CFrame" then return pivot.Position end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.Position end
+	end
+	return nil
+end
+
+local function findBunkerActionUi()
+	local enterBtn, exitFound = nil, false
+	for _, desc in ipairs(PlayerGui:GetDescendants()) do
+		if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+		if not isGuiVisible(desc) then continue end
+
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			local low = string.lower(tostring(desc.Text or ""))
+			if string.find(low, "exit bunker", 1, true) then
+				exitFound = true
+			elseif string.find(low, "enter bunker", 1, true) then
+				enterBtn = desc:IsA("GuiButton") and desc or desc:FindFirstAncestorWhichIsA("GuiButton") or desc
+			end
+		end
+	end
+	return enterBtn, exitFound
+end
+
+local function clickMobileButton(targetInst)
+	if not targetInst then return false end
+	local btnObj = targetInst:IsA("GuiButton") and targetInst or targetInst:FindFirstAncestorWhichIsA("GuiButton")
+
+	if btnObj then
+		pcall(function()
+			if typeof(firesignal) == "function" then
+				firesignal(btnObj.MouseButton1Click)
+				firesignal(btnObj.MouseButton1Down)
+				firesignal(btnObj.MouseButton1Up)
+				firesignal(btnObj.Activated)
+			end
+		end)
+	end
+
+	local guiObj = btnObj or (targetInst:IsA("GuiObject") and targetInst or nil)
+	if guiObj and VirtualInputManager then
+		local pos = guiObj.AbsolutePosition + (guiObj.AbsoluteSize * 0.5)
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+			task.wait(0.03)
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+		end)
+		return true
+	end
+	return btnObj ~= nil
+end
+
+local function scanWorldBunkerAndDrones(nowClock)
+	if (nowClock - lastWorldScanTick) < WORLD_SCAN_INTERVAL then return end
+	lastWorldScanTick = nowClock
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local myPos = hrp and hrp.Position
+
+	if activeBunkerObj and not isObjectAlive(activeBunkerObj) then
+		activeBunkerObj = nil
+	end
+
+	local bestBunker = activeBunkerObj
+	local bestDist = 40
+	local droneCount = 0
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			local lowName = string.lower(obj.Name)
+			if string.find(lowName, "bunker", 1, true) and isObjectAlive(obj) then
+				if not bestBunker then
+					if isOwnedByLocalPlayer(obj) then
+						bestBunker = obj
+					elseif myPos then
+						local bPos = getObjectPosition(obj)
+						if bPos then
+							local d = (bPos - myPos).Magnitude
+							if d < bestDist then
+								bestDist = d
+								bestBunker = obj
+							end
+						end
+					end
+				end
+			elseif string.find(lowName, "drone", 1, true) and isObjectAlive(obj) then
+				local parentLow = obj.Parent and string.lower(obj.Parent.Name) or ""
+				if not string.find(parentLow, "drone", 1, true) then
+					if isOwnedByLocalPlayer(obj) or not obj:FindFirstChild("Owner") then
+						droneCount += 1
+					end
+				end
+			end
+		end
+	end
+
+	activeBunkerObj = bestBunker
+	activeDroneCount = droneCount
+end
+
+local function stepAutoBunker(nowClock)
+	if not autoBunker then return end
+
+	local enterBtn, exitFound = findBunkerActionUi()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+	if exitFound or (hum and hum.Sit) then
+		bunkerStateText = "EXIT BUNKER (AMAN)"
+		return
+	end
+
+	if enterBtn then
+		bunkerStateText = "ENTER BUNKER"
+		if (nowClock - lastBunkerEnterTick) >= BUNKER_ENTER_INTERVAL then
+			lastBunkerEnterTick = nowClock
+			clickMobileButton(enterBtn)
+		end
+		return
+	end
+
+	if activeBunkerObj and isObjectAlive(activeBunkerObj) then
+		bunkerStateText = "DEKATI BUNKER"
+		local bPos = getObjectPosition(activeBunkerObj)
+		if hrp and bPos and (bPos - hrp.Position).Magnitude > 5 then
+			hrp.CFrame = CFrame.new(bPos + Vector3.new(0, 2, 0))
+		end
+		return
+	end
+
+	if lastBunkerSpot and (nowClock - lastBunkerPlaceTick) < 1.5 and hrp then
+		if (lastBunkerSpot - hrp.Position).Magnitude > 6 then
+			hrp.CFrame = CFrame.new(lastBunkerSpot + Vector3.new(0, 2, 0))
+		end
+		return
+	end
+
+	bunkerStateText = "PASANG"
+	if (nowClock - lastBunkerPlaceTick) >= BUNKER_PLACE_COOLDOWN then
+		lastBunkerPlaceTick = nowClock
+		if hrp then
+			lastBunkerSpot = hrp.Position
+		end
+		if fireRemote("Place", 1) then
+			triggerBunker += 1
+			bunkerPlacedCount = math.min(BUNKER_MAX_STOCK, bunkerPlacedCount + 1)
+			updateCountDisplay()
+		end
+	end
+end
+
+local function stepAutoDrone(nowClock)
+	if not autoDrone then return end
+	if activeDroneCount >= DRONE_MAX_ACTIVE then return end
+	if (nowClock - lastDronePlaceTick) < DRONE_PLACE_INTERVAL then return end
+
+	lastDronePlaceTick = nowClock
+	if fireRemote("Place", 3) then
+		triggerDrone += 1
+		activeDroneCount = math.min(DRONE_MAX_ACTIVE, activeDroneCount + 1)
+		updateCountDisplay()
+	end
+end
+
+local function parseWaveText(text)
+	if not text or text == "" then return end
+	local w = tonumber(string.match(string.upper(text), "WAVE%s*(%d+)"))
+	if w and w ~= currentWave then
+		currentWave = w
+		WaveLabel.Text = string.format("WAVE: %d", currentWave)
+		updateCountDisplay()
+	end
+end
+
+local function disconnectAll()
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end) end
+	end
+	table.clear(connections)
+end
+
+local function resetMatchState()
+	local now = os.clock()
+	if (now - lastReplayResetClock) < 0.8 then return end
+	lastReplayResetClock = now
+
+	currentWave = 0
+	triggerBunker, triggerDrone, gunBuyAttempts = 0, 0, 0
+	activeBunkerObj, lastBunkerSpot, bunkerPlacedCount, bunkerStateText = nil, nil, 0, "PASANG"
+	activeDroneCount = 0
+	lastBunkerPlaceTick, lastBunkerEnterTick, lastDronePlaceTick = 0, 0, 0
+	lastSkipWaveTick, lastSkippingSeenClock = 0, -math.huge
+	skipUiDetectedNow, skippingTextDetectedNow = false, false
+	lastUpgradeTick = 0
+	gunDamageMaxedDetected, healthMaxedDetected, manualGunMaxed = false, false, false
+	WaveLabel.Text = "WAVE: -"
+	syncUI()
+end
+
+local function connectHudAndLoop()
+	disconnectAll()
+
+	table.insert(connections, RunService.Heartbeat:Connect(function()
+		if not ScreenGui.Parent then return end
+		local now = os.clock()
+
+		stepAutoSkipWave(now)
+		stepAutoUpgradeGunToHp(now)
+
+		if isEnabled then
+			scanWorldBunkerAndDrones(now)
+			stepAutoBunker(now)
+			stepAutoDrone(now)
+		end
+		updateCountDisplay()
+	end))
+
+	local hud = PlayerGui:FindFirstChild("Hud")
+	local hudRoot = hud and hud:FindFirstChild("HudRoot")
+	if hudRoot then
+		local wallet = hudRoot:FindFirstChild("Wallet")
+		local wLbl = wallet and wallet:FindFirstChild("TextLabel", true)
+		if wLbl and wLbl:IsA("TextLabel") then
+			updateDiamondDisplay(wLbl.Text)
+			table.insert(connections, wLbl:GetPropertyChangedSignal("Text"):Connect(function() updateDiamondDisplay(wLbl.Text) end))
+		end
+
+		for _, n in ipairs({ "WaveCard", "Frame" }) do
+			local c = hudRoot:FindFirstChild(n)
+			local tLbl = c and c:FindFirstChild("TextLabel")
+			if tLbl and tLbl:IsA("TextLabel") then
+				parseWaveText(tLbl.Text)
+				table.insert(connections, tLbl:GetPropertyChangedSignal("Text"):Connect(function() parseWaveText(tLbl.Text) end))
+			end
+		end
+	end
+end
+
+MiniBtn.MouseButton1Click:Connect(function() isMinimized = not isMinimized; syncUI() end)
+BunkerBtn.MouseButton1Click:Connect(function() autoBunker = not autoBunker; syncUI() end)
+DroneBtn.MouseButton1Click:Connect(function() autoDrone = not autoDrone; syncUI() end)
+SkipWaveBtn.MouseButton1Click:Connect(function() autoSkipWave = not autoSkipWave; if autoSkipWave then lastSkipWaveTick = 0 end; syncUI() end)
+UpgSeqBtn.MouseButton1Click:Connect(function() autoUpgradeGunToHp = not autoUpgradeGunToHp; if autoUpgradeGunToHp then lastUpgradeTick = 0; refreshMaxedInfo(os.clock()) end; syncUI() end)
+GunMaxBtn.MouseButton1Click:Connect(function() manualGunMaxed = not manualGunMaxed; syncUI() end)
+ResetBtn.MouseButton1Click:Connect(function()
+	manualGunMaxed, gunDamageMaxedDetected, healthMaxedDetected = false, false, false
+	gunBuyAttempts, lastUpgradeTick = 0, 0
+	activeBunkerObj, lastBunkerSpot, bunkerPlacedCount, activeDroneCount = nil, nil, 0, 0
+	syncUI()
+end)
+ToggleButton.MouseButton1Click:Connect(function() isEnabled = not isEnabled; syncUI() end)
+CloseBtn.MouseButton1Click:Connect(function() disconnectAll(); ScreenGui:Destroy() end)
+
+PlayerGui.DescendantAdded:Connect(function(desc)
+	if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+		checkMaxedText(desc.Text)
+		if string.find(string.lower(tostring(desc.Text or "")), "skipping", 1, true) then
+			lastSkippingSeenClock, skippingTextDetectedNow = os.clock(), true
+			updateCountDisplay()
+		end
+	elseif desc:IsA("StringValue") then
+		checkMaxedText(desc.Value)
+	end
+
+	if desc.Name == "Hud" then
+		task.wait(0.25)
+		if ScreenGui.Parent then resetMatchState(); connectHudAndLoop() end
+	elseif desc.Name == "WaveCard" or desc.Name == "Wallet" then
+		task.wait(0.15)
+		if ScreenGui.Parent then connectHudAndLoop() end
+	end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	if ScreenGui.Parent then resetMatchState(); connectHudAndLoop() end
+end)
+
+syncUI()
+connectHudAndLoop()
