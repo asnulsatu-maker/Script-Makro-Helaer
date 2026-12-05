@@ -1,0 +1,385 @@
+local Players, RS, CoreGui, RunService =
+	game:GetService("Players"),
+	game:GetService("ReplicatedStorage"),
+	game:GetService("CoreGui"),
+	game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Konfigurasi awal
+local masterEnabled = true
+local isMinimized = false
+local autoPlace3WhenGunMax = true
+local autoPlace2WhenHpMax = true
+
+local manualGunMaxed = false
+local manualHpMaxed = false
+local gunMaxedDetected = false
+local hpMaxedDetected = false
+
+local PLACE3_MAX = 5
+local PLACE2_MAX = 5
+local PLACE3_INTERVAL = 0.80
+local PLACE2_INTERVAL = 1.00
+local SCAN_INTERVAL = 0.40
+
+local place3Count = 0
+local place2Count = 0
+local place3Sent = 0
+local place2Sent = 0
+
+local lastPlace3Tick = 0
+local lastPlace2Tick = 0
+local lastScanTick = 0
+local lastResetClock = 0
+
+local connections = {}
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	local okCore = pcall(function() return CoreGui:GetChildren() end)
+	if okCore then
+		return CoreGui
+	end
+	return PlayerGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ CoreGui, PlayerGui, guiParent }) do
+	local old = p and p:FindFirstChild("Place2Place3AutoUI")
+	if old then
+		pcall(function() old:Destroy() end)
+	end
+end
+
+local function corner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+	return inst
+end
+
+local function lbl(parent, size, pos, bg, color, text, ts, bold, align)
+	local t = Instance.new("TextLabel")
+	t.Size, t.Position = size, pos
+	t.BackgroundTransparency = bg and 0 or 1
+	if bg then t.BackgroundColor3 = bg end
+	t.TextColor3, t.Text, t.TextSize = color, tostring(text), ts
+	t.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	t.TextXAlignment = align or Enum.TextXAlignment.Center
+	t.TextWrapped = true
+	t.ZIndex = 5
+	t.Parent = parent
+	return bg and corner(t, 6) or t
+end
+
+local function btn(parent, size, pos, bg, text, ts)
+	local b = Instance.new("TextButton")
+	b.Size, b.Position, b.BackgroundColor3 = size, pos, bg
+	b.Text, b.TextColor3, b.TextSize = tostring(text), Color3.fromRGB(255, 255, 255), ts
+	b.Font = Enum.Font.GothamBold
+	b.TextWrapped = true
+	b.ZIndex = 6
+	b.Parent = parent
+	return corner(b, 7)
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "Place2Place3AutoUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 1020
+ScreenGui.Parent = guiParent
+
+local fullSize, miniSize = UDim2.new(0, 320, 0, 325), UDim2.new(0, 320, 0, 38)
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = fullSize
+MainFrame.Position = UDim2.new(0.03, 0, 0.16, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(24, 25, 32)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active, MainFrame.Draggable, MainFrame.ZIndex = true, true, 2
+MainFrame.Parent = ScreenGui
+corner(MainFrame, 10)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = MainFrame
+
+local function updateScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	local minDim = math.min(vp.X, vp.Y)
+	local scale = math.clamp(minDim / 540, 0.85, 1.3)
+	if vp.X < 650 then
+		scale = math.clamp(vp.X / 390, 0.85, 1.2)
+	end
+	uiScale.Scale = scale
+end
+updateScale()
+if Camera then
+	table.insert(connections, Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+end
+
+lbl(MainFrame, UDim2.new(1, -76, 0, 34), UDim2.new(0, 12, 0, 2), nil, Color3.new(1, 1, 1), "Auto Place 3 & Place 2", 14, true, Enum.TextXAlignment.Left)
+local MiniBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -64, 0, 5), Color3.fromRGB(65, 75, 95), "-", 15)
+local CloseBtn = btn(MainFrame, UDim2.new(0, 28, 0, 28), UDim2.new(1, -32, 0, 5), Color3.fromRGB(185, 55, 55), "X", 13)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Size, BodyFrame.Position = UDim2.new(1, 0, 1, -36), UDim2.new(0, 0, 0, 36)
+BodyFrame.BackgroundTransparency, BodyFrame.ZIndex = 1, 3
+BodyFrame.Parent = MainFrame
+
+local StatusLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 26), UDim2.new(0.04, 0, 0.01, 0), Color3.fromRGB(17, 22, 30), Color3.fromRGB(255, 210, 90), "Gun: MENUNGGU MAX | HP: MENUNGGU MAX", 11, true)
+local CountLabel = lbl(BodyFrame, UDim2.new(0.92, 0, 0, 20), UDim2.new(0.04, 0, 0.11, 0), nil, Color3.fromRGB(210, 220, 235), "Place(3): 0/5 (0x) | Place(2): 0/5 (0x)", 11, true)
+
+local Place3Btn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.195, 0), Color3.fromRGB(50, 175, 85), "Place(3) Saat Gun Max: ON", 11)
+local Place2Btn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 28), UDim2.new(0.04, 0, 0.305, 0), Color3.fromRGB(50, 175, 85), "Place(2) Saat HP Max: ON", 11)
+
+local ForceGunBtn = btn(BodyFrame, UDim2.new(0.45, 0, 0, 28), UDim2.new(0.04, 0, 0.415, 0), Color3.fromRGB(65, 85, 115), "Force Gun MAX: OFF", 10)
+local ForceHpBtn = btn(BodyFrame, UDim2.new(0.45, 0, 0, 28), UDim2.new(0.51, 0, 0.415, 0), Color3.fromRGB(65, 85, 115), "Force HP MAX: OFF", 10)
+
+local ResetBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 26), UDim2.new(0.04, 0, 0.525, 0), Color3.fromRGB(75, 75, 88), "Reset Status & Counter", 11)
+local MasterBtn = btn(BodyFrame, UDim2.new(0.92, 0, 0, 36), UDim2.new(0.04, 0, 0.635, 0), Color3.fromRGB(50, 175, 85), "Master Auto: ON", 13)
+
+local function isGunMaxed()
+	return manualGunMaxed or gunMaxedDetected
+end
+
+local function isHpMaxed()
+	return manualHpMaxed or hpMaxedDetected
+end
+
+local function checkMaxText(raw)
+	if typeof(raw) ~= "string" or raw == "" then return false end
+	local low = string.lower(raw)
+	local changed = false
+	if not gunMaxedDetected and string.find(low, "gun damage is maxed out", 1, true) then
+		gunMaxedDetected, changed = true, true
+	end
+	if not hpMaxedDetected and string.find(low, "health is maxed out", 1, true) then
+		hpMaxedDetected, changed = true, true
+	end
+	return changed
+end
+
+local function scanMaxGui(nowClock)
+	if gunMaxedDetected and hpMaxedDetected then return false end
+	if nowClock and (nowClock - lastScanTick) < SCAN_INTERVAL then return false end
+	if nowClock then lastScanTick = nowClock end
+
+	local changed = false
+	for _, desc in ipairs(PlayerGui:GetDescendants()) do
+		if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then continue end
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+			if checkMaxText(desc.Text) then changed = true end
+		elseif desc:IsA("StringValue") and checkMaxText(desc.Value) then
+			changed = true
+		end
+	end
+	return changed
+end
+
+local function getRequestRemote()
+	local remotes = RS:FindFirstChild("Remotes")
+	local req = remotes and remotes:FindFirstChild("Request")
+	return (req and req:IsA("RemoteEvent")) and req or RS:FindFirstChild("Request", true)
+end
+
+local function firePlace(slotId)
+	local req = getRequestRemote()
+	if not req then return false end
+	local ok = pcall(function()
+		req:FireServer("Place", slotId)
+	end)
+	return ok
+end
+
+local function syncUI()
+	BodyFrame.Visible = not isMinimized
+	MainFrame.Size = isMinimized and miniSize or fullSize
+	MiniBtn.Text = isMinimized and "+" or "-"
+
+	Place3Btn.BackgroundColor3 = autoPlace3WhenGunMax and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	Place3Btn.Text = autoPlace3WhenGunMax and "Place(3) Saat Gun Max: ON" or "Place(3) Saat Gun Max: OFF"
+
+	Place2Btn.BackgroundColor3 = autoPlace2WhenHpMax and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(185, 55, 55)
+	Place2Btn.Text = autoPlace2WhenHpMax and "Place(2) Saat HP Max: ON" or "Place(2) Saat HP Max: OFF"
+
+	if manualGunMaxed then
+		ForceGunBtn.BackgroundColor3 = Color3.fromRGB(155, 105, 40)
+		ForceGunBtn.Text = "Force Gun MAX: ON"
+	elseif gunMaxedDetected then
+		ForceGunBtn.BackgroundColor3 = Color3.fromRGB(45, 135, 195)
+		ForceGunBtn.Text = "Gun MAX: AUTO"
+	else
+		ForceGunBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 115)
+		ForceGunBtn.Text = "Force Gun MAX: OFF"
+	end
+
+	if manualHpMaxed then
+		ForceHpBtn.BackgroundColor3 = Color3.fromRGB(155, 105, 40)
+		ForceHpBtn.Text = "Force HP MAX: ON"
+	elseif hpMaxedDetected then
+		ForceHpBtn.BackgroundColor3 = Color3.fromRGB(45, 135, 195)
+		ForceHpBtn.Text = "HP MAX: AUTO"
+	else
+		ForceHpBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 115)
+		ForceHpBtn.Text = "Force HP MAX: OFF"
+	end
+
+	MasterBtn.BackgroundColor3 = masterEnabled and Color3.fromRGB(50, 175, 85) or Color3.fromRGB(190, 55, 55)
+	MasterBtn.Text = masterEnabled and "Master Auto: ON" or "Master Auto: OFF"
+
+	local gunStr = isGunMaxed() and "Gun: MAX" or "Gun: WAIT"
+	local hpStr = isHpMaxed() and "HP: MAX" or "HP: WAIT"
+	StatusLabel.Text = gunStr .. " | " .. hpStr
+	if isGunMaxed() and isHpMaxed() then
+		StatusLabel.TextColor3 = Color3.fromRGB(115, 240, 220)
+	elseif isGunMaxed() or isHpMaxed() then
+		StatusLabel.TextColor3 = Color3.fromRGB(165, 225, 255)
+	else
+		StatusLabel.TextColor3 = Color3.fromRGB(255, 210, 90)
+	end
+
+	CountLabel.Text = string.format(
+		"Place(3): %d/%d (%dx) | Place(2): %d/%d (%dx)",
+		place3Count, PLACE3_MAX, place3Sent,
+		place2Count, PLACE2_MAX, place2Sent
+	)
+end
+
+local function resetState()
+	local now = os.clock()
+	if (now - lastResetClock) < 0.6 then return end
+	lastResetClock = now
+
+	gunMaxedDetected = false
+	hpMaxedDetected = false
+	manualGunMaxed = false
+	manualHpMaxed = false
+	place3Count = 0
+	place2Count = 0
+	place3Sent = 0
+	place2Sent = 0
+	lastPlace3Tick = 0
+	lastPlace2Tick = 0
+	lastScanTick = 0
+	syncUI()
+end
+
+local function stepPlace3(nowClock)
+	if not autoPlace3WhenGunMax then return end
+	if not isGunMaxed() then return end
+	if place3Count >= PLACE3_MAX then return end
+	if (nowClock - lastPlace3Tick) < PLACE3_INTERVAL then return end
+
+	lastPlace3Tick = nowClock
+	if firePlace(3) then
+		place3Sent += 1
+		place3Count = math.min(PLACE3_MAX, place3Count + 1)
+		syncUI()
+	end
+end
+
+local function stepPlace2(nowClock)
+	if not autoPlace2WhenHpMax then return end
+	if not isHpMaxed() then return end
+	if place2Count >= PLACE2_MAX then return end
+	if (nowClock - lastPlace2Tick) < PLACE2_INTERVAL then return end
+
+	lastPlace2Tick = nowClock
+	if firePlace(2) then
+		place2Sent += 1
+		place2Count = math.min(PLACE2_MAX, place2Count + 1)
+		syncUI()
+	end
+end
+
+MiniBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	syncUI()
+end)
+
+Place3Btn.MouseButton1Click:Connect(function()
+	autoPlace3WhenGunMax = not autoPlace3WhenGunMax
+	if autoPlace3WhenGunMax then lastPlace3Tick = 0 end
+	syncUI()
+end)
+
+Place2Btn.MouseButton1Click:Connect(function()
+	autoPlace2WhenHpMax = not autoPlace2WhenHpMax
+	if autoPlace2WhenHpMax then lastPlace2Tick = 0 end
+	syncUI()
+end)
+
+ForceGunBtn.MouseButton1Click:Connect(function()
+	manualGunMaxed = not manualGunMaxed
+	if manualGunMaxed then lastPlace3Tick = 0 end
+	syncUI()
+end)
+
+ForceHpBtn.MouseButton1Click:Connect(function()
+	manualHpMaxed = not manualHpMaxed
+	if manualHpMaxed then lastPlace2Tick = 0 end
+	syncUI()
+end)
+
+ResetBtn.MouseButton1Click:Connect(function()
+	resetState()
+end)
+
+MasterBtn.MouseButton1Click:Connect(function()
+	masterEnabled = not masterEnabled
+	if masterEnabled then
+		lastPlace3Tick = 0
+		lastPlace2Tick = 0
+	end
+	syncUI()
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+	masterEnabled = false
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then
+			pcall(function() c:Disconnect() end)
+		end
+	end
+	table.clear(connections)
+	ScreenGui:Destroy()
+end)
+
+table.insert(connections, PlayerGui.DescendantAdded:Connect(function(desc)
+	if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+		if checkMaxText(desc.Text) then
+			syncUI()
+		end
+	elseif desc:IsA("StringValue") then
+		if checkMaxText(desc.Value) then
+			syncUI()
+		end
+	end
+end))
+
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	if ScreenGui and ScreenGui.Parent then
+		resetState()
+	end
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not ScreenGui or not ScreenGui.Parent or not masterEnabled then return end
+	local now = os.clock()
+	if scanMaxGui(now) then
+		syncUI()
+	end
+	stepPlace3(now)
+	stepPlace2(now)
+end))
+
+syncUI()
