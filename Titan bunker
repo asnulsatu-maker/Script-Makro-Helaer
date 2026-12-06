@@ -1,0 +1,843 @@
+local Players, RS, CoreGui, RunService, UIS, ProximityPromptService =
+	game:GetService("Players"),
+	game:GetService("ReplicatedStorage"),
+	game:GetService("CoreGui"),
+	game:GetService("RunService"),
+	game:GetService("UserInputService"),
+	game:GetService("ProximityPromptService")
+
+local VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+	and game:GetService("VirtualUser") or nil
+
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+	and game:GetService("VirtualInputManager") or nil
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Auto Pasang ON saat awal ([K]), Spam Place(2) ON saat awal ([L]), Auto Masuk & Anti-Idle aktif terus
+local isAutoPlaceEnabled = true
+local isSpamPlace2Enabled = true
+local isMinimized = false
+
+local BUNKER_PLACE_COOLDOWN = 0.03
+local SPAM_PLACE2_INTERVAL = 0.15 -- Jeda spam Place(2) dalam detik
+local BUNKER_ENTER_INTERVAL = 0.18 -- Jeda antar percobaan masuk agar tidak dobel pencet saat transisi
+local POST_ENTER_LOCKOUT = 0.35 -- Kunci setelah memicu masuk supaya tidak kepencet lagi dan malah keluar
+local ENTER_SETTLE_GRACE = 0.10
+local INSIDE_HOLD_DURATION = 0.15
+local ENTER_DETECT_RADIUS = 55
+local NEAR_BUNKER_NO_F_RADIUS = 14
+local DROP_SETTLE_DELAY = 0.06
+local UI_ONLY_DELAY = 0.04
+local ANTI_IDLE_INTERVAL = 540
+
+local lastBunkerPlaceTick = 0
+local lastSpamPlace2Tick = 0
+local lastBunkerEnterTick = 0
+local postEnterLockUntil = 0
+local lastInsideOrExitTick = 0
+local lastConfirmedInsideTick = 0
+local bunkerReadySinceTick = nil
+local lastAntiIdleTick = os.clock()
+local activeBunkerObj = nil
+local bunkerStateText = "PASANG"
+local triggerCount = 0
+local place2SpamCount = 0
+local lastStatusText = ""
+local lastHpKey = ""
+
+local trackedPrompts = {}
+local trackedClickDetectors = {}
+local actionUiElements = {}
+local textSignals = {}
+local connections = {}
+
+local boundHpTarget = nil
+local hpSizeConn = nil
+local hpVisConn = nil
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	local okCore = pcall(function() return CoreGui:GetChildren() end)
+	if okCore then
+		return CoreGui
+	end
+	return PlayerGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ guiParent, CoreGui, PlayerGui }) do
+	local old = p and p:FindFirstChild("FancyBunkerAutoUI")
+	if old then
+		pcall(function() old:Destroy() end)
+	end
+end
+
+local function addCorner(inst, radius)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, radius)
+	corner.Parent = inst
+	return inst
+end
+
+local function addStroke(inst, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0.35
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+local function setGradient(inst, c0, c1, rot)
+	local g = inst:FindFirstChildOfClass("UIGradient")
+	if not g then
+		g = Instance.new("UIGradient")
+		g.Parent = inst
+	end
+	g.Color = ColorSequence.new(c0, c1)
+	g.Rotation = rot or 90
+	return g
+end
+
+local function makeLabel(parent, size, pos, bg, color, text, ts, bold, align)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size, lbl.Position = size, pos
+	lbl.BackgroundTransparency = bg and 0 or 1
+	if bg then lbl.BackgroundColor3 = bg end
+	lbl.TextColor3, lbl.Text, lbl.TextSize = color, tostring(text), ts
+	lbl.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+	lbl.TextXAlignment = align or Enum.TextXAlignment.Center
+	lbl.TextWrapped = true
+	lbl.ZIndex = 6
+	lbl.Parent = parent
+	return lbl
+end
+
+local function makeBtn(parent, size, pos, bg, text, ts)
+	local btn = Instance.new("TextButton")
+	btn.Size, btn.Position, btn.BackgroundColor3 = size, pos, bg
+	btn.Text, btn.TextColor3, btn.TextSize = tostring(text), Color3.fromRGB(248, 250, 255), ts
+	btn.Font = Enum.Font.GothamBold
+	btn.TextWrapped = true
+	btn.AutoButtonColor = true
+	btn.ZIndex = 7
+	btn.Parent = parent
+	addCorner(btn, 9)
+	return btn
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "FancyBunkerAutoUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 2100
+ScreenGui.Parent = guiParent
+
+local fullSize = UDim2.new(0, 304, 0, 268)
+local miniSize = UDim2.new(0, 304, 0, 44)
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = fullSize
+MainFrame.Position = UDim2.new(0.5, -152, 0.20, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(16, 17, 23)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active, MainFrame.Draggable, MainFrame.ZIndex = true, true, 2
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 14)
+setGradient(MainFrame, Color3.fromRGB(24, 26, 36), Color3.fromRGB(13, 14, 20), 135)
+local mainStroke = addStroke(MainFrame, Color3.fromRGB(212, 175, 85), 1.2, 0.45)
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = MainFrame
+
+local function updateScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	local scale = math.clamp(math.min(vp.X / 1280, vp.Y / 720), 0.8, 1.25)
+	if vp.X < 650 then
+		scale = math.clamp(vp.X / 390, 0.82, 1.15)
+	end
+	uiScale.Scale = scale
+end
+updateScale()
+if Camera then
+	table.insert(connections, Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+end
+
+-- Header Fancy
+local HeaderBar = Instance.new("Frame")
+HeaderBar.Size = UDim2.new(1, -16, 0, 34)
+HeaderBar.Position = UDim2.new(0, 8, 0, 5)
+HeaderBar.BackgroundColor3 = Color3.fromRGB(28, 30, 42)
+HeaderBar.BorderSizePixel = 0
+HeaderBar.ZIndex = 4
+HeaderBar.Parent = MainFrame
+addCorner(HeaderBar, 10)
+addStroke(HeaderBar, Color3.fromRGB(95, 105, 135), 1, 0.65)
+
+local AccentStrip = Instance.new("Frame")
+AccentStrip.Size = UDim2.new(0, 4, 0, 18)
+AccentStrip.Position = UDim2.new(0, 8, 0.5, -9)
+AccentStrip.BackgroundColor3 = Color3.fromRGB(224, 182, 86)
+AccentStrip.BorderSizePixel = 0
+AccentStrip.ZIndex = 5
+AccentStrip.Parent = HeaderBar
+addCorner(AccentStrip, 2)
+
+makeLabel(HeaderBar, UDim2.new(1, -86, 1, 0), UDim2.new(0, 18, 0, 0), nil, Color3.fromRGB(245, 246, 252), "BUNKER VAULT • AUTO", 13, true, Enum.TextXAlignment.Left)
+
+local MiniBtn = makeBtn(HeaderBar, UDim2.new(0, 24, 0, 24), UDim2.new(1, -56, 0.5, -12), Color3.fromRGB(44, 49, 68), "-", 14)
+addStroke(MiniBtn, Color3.fromRGB(130, 145, 185), 1, 0.55)
+
+local CloseBtn = makeBtn(HeaderBar, UDim2.new(0, 24, 0, 24), UDim2.new(1, -28, 0.5, -12), Color3.fromRGB(145, 38, 48), "X", 12)
+addStroke(CloseBtn, Color3.fromRGB(235, 110, 120), 1, 0.55)
+
+local BodyFrame = Instance.new("Frame")
+BodyFrame.Size = UDim2.new(1, -16, 1, -46)
+BodyFrame.Position = UDim2.new(0, 8, 0, 42)
+BodyFrame.BackgroundTransparency = 1
+BodyFrame.ZIndex = 4
+BodyFrame.Parent = MainFrame
+
+-- Kartu Darah Bunker (Instan via Signal)
+local HpCard = Instance.new("Frame")
+HpCard.Size = UDim2.new(1, 0, 0, 44)
+HpCard.Position = UDim2.new(0, 0, 0, 0)
+HpCard.BackgroundColor3 = Color3.fromRGB(21, 23, 33)
+HpCard.BorderSizePixel = 0
+HpCard.ZIndex = 5
+HpCard.Parent = BodyFrame
+addCorner(HpCard, 10)
+local hpStroke = addStroke(HpCard, Color3.fromRGB(90, 110, 145), 1, 0.45)
+
+makeLabel(HpCard, UDim2.new(0.62, -8, 0, 16), UDim2.new(0, 8, 0, 4), nil, Color3.fromRGB(165, 175, 200), "DARAH BUNKER", 10, true, Enum.TextXAlignment.Left)
+local HpValLabel = makeLabel(HpCard, UDim2.new(0.38, -8, 0, 16), UDim2.new(0.62, 0, 0, 4), nil, Color3.fromRGB(130, 235, 170), "--", 11, true, Enum.TextXAlignment.Right)
+
+local HpBarBg = Instance.new("Frame")
+HpBarBg.Size = UDim2.new(1, -16, 0, 12)
+HpBarBg.Position = UDim2.new(0, 8, 0, 24)
+HpBarBg.BackgroundColor3 = Color3.fromRGB(32, 36, 50)
+HpBarBg.BorderSizePixel = 0
+HpBarBg.ZIndex = 6
+HpBarBg.Parent = HpCard
+addCorner(HpBarBg, 6)
+
+local HpBarFill = Instance.new("Frame")
+HpBarFill.Size = UDim2.new(0, 0, 1, 0)
+HpBarFill.Position = UDim2.new(0, 0, 0, 0)
+HpBarFill.BackgroundColor3 = Color3.fromRGB(45, 185, 105)
+HpBarFill.BorderSizePixel = 0
+HpBarFill.ZIndex = 7
+HpBarFill.Parent = HpBarBg
+addCorner(HpBarFill, 6)
+
+-- Kartu Status Berbingkai
+local StatusCard = Instance.new("Frame")
+StatusCard.Size = UDim2.new(1, 0, 0, 52)
+StatusCard.Position = UDim2.new(0, 0, 0, 50)
+StatusCard.BackgroundColor3 = Color3.fromRGB(21, 23, 33)
+StatusCard.BorderSizePixel = 0
+StatusCard.ZIndex = 5
+StatusCard.Parent = BodyFrame
+addCorner(StatusCard, 10)
+local statusStroke = addStroke(StatusCard, Color3.fromRGB(115, 175, 255), 1.1, 0.45)
+
+makeLabel(StatusCard, UDim2.new(1, -16, 0, 15), UDim2.new(0, 8, 0, 4), nil, Color3.fromRGB(150, 158, 185), "NO DOUBLE-TAP • ANTI-IDLE: ON", 10, true, Enum.TextXAlignment.Left)
+local StatusLabel = makeLabel(StatusCard, UDim2.new(1, -16, 0, 22), UDim2.new(0, 8, 0, 22), nil, Color3.fromRGB(145, 210, 255), "Status: PASANG • B:0x | P2:0x", 12, true, Enum.TextXAlignment.Left)
+
+-- Tombol Toggle Auto Pasang Bunker + Keybind [K]
+local ToggleBtn = makeBtn(BodyFrame, UDim2.new(1, 0, 0, 40), UDim2.new(0, 0, 0, 108), Color3.fromRGB(34, 148, 86), "AUTO PASANG BUNKER: ON  [K]", 12)
+local toggleStroke = addStroke(ToggleBtn, Color3.fromRGB(110, 240, 165), 1.2, 0.35)
+
+-- Tombol Toggle Spam Place(2) + Keybind [L]
+local SpamPlace2Btn = makeBtn(BodyFrame, UDim2.new(1, 0, 0, 40), UDim2.new(0, 0, 0, 154), Color3.fromRGB(34, 148, 86), "SPAM PLACE(2): ON  [L]", 12)
+local spamPlace2Stroke = addStroke(SpamPlace2Btn, Color3.fromRGB(110, 240, 165), 1.2, 0.35)
+
+local function syncUi()
+	BodyFrame.Visible = not isMinimized
+	MainFrame.Size = isMinimized and miniSize or fullSize
+	MiniBtn.Text = isMinimized and "+" or "-"
+
+	if isAutoPlaceEnabled then
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(32, 142, 84)
+		setGradient(ToggleBtn, Color3.fromRGB(42, 168, 102), Color3.fromRGB(24, 112, 66), 90)
+		ToggleBtn.Text = "AUTO PASANG BUNKER: ON  [K]"
+		toggleStroke.Color = Color3.fromRGB(120, 245, 172)
+		AccentStrip.BackgroundColor3 = Color3.fromRGB(224, 182, 86)
+		mainStroke.Color = Color3.fromRGB(212, 175, 85)
+	else
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(48, 92, 148)
+		setGradient(ToggleBtn, Color3.fromRGB(62, 116, 184), Color3.fromRGB(36, 72, 118), 90)
+		ToggleBtn.Text = "AUTO PASANG: OFF (HEMAT)  [K]"
+		toggleStroke.Color = Color3.fromRGB(135, 195, 255)
+		AccentStrip.BackgroundColor3 = Color3.fromRGB(115, 175, 255)
+		mainStroke.Color = Color3.fromRGB(115, 165, 235)
+	end
+
+	if isSpamPlace2Enabled then
+		SpamPlace2Btn.BackgroundColor3 = Color3.fromRGB(32, 142, 84)
+		setGradient(SpamPlace2Btn, Color3.fromRGB(42, 168, 102), Color3.fromRGB(24, 112, 66), 90)
+		SpamPlace2Btn.Text = "SPAM PLACE(2): ON  [L]"
+		spamPlace2Stroke.Color = Color3.fromRGB(120, 245, 172)
+	else
+		SpamPlace2Btn.BackgroundColor3 = Color3.fromRGB(145, 42, 52)
+		setGradient(SpamPlace2Btn, Color3.fromRGB(175, 52, 64), Color3.fromRGB(115, 32, 40), 90)
+		SpamPlace2Btn.Text = "SPAM PLACE(2): OFF  [L]"
+		spamPlace2Stroke.Color = Color3.fromRGB(240, 125, 135)
+	end
+end
+
+local function toggleAutoPlace()
+	isAutoPlaceEnabled = not isAutoPlaceEnabled
+	syncUi()
+end
+
+local function toggleSpamPlace2()
+	isSpamPlace2Enabled = not isSpamPlace2Enabled
+	if isSpamPlace2Enabled then
+		lastSpamPlace2Tick = 0
+	end
+	syncUi()
+end
+
+local function updateStatusLabel()
+	local nextText = string.format("Status: %s • B:%dx | P2:%dx", bunkerStateText, triggerCount, place2SpamCount)
+	if nextText ~= lastStatusText then
+		lastStatusText = nextText
+		StatusLabel.Text = nextText
+		if bunkerStateText == "EXIT BUNKER (AMAN)" then
+			StatusLabel.TextColor3 = Color3.fromRGB(110, 245, 210)
+			statusStroke.Color = Color3.fromRGB(110, 245, 210)
+		elseif bunkerStateText == "ENTER BUNKER" then
+			StatusLabel.TextColor3 = Color3.fromRGB(255, 215, 95)
+			statusStroke.Color = Color3.fromRGB(255, 215, 95)
+		elseif bunkerStateText == "TURUN..." then
+			StatusLabel.TextColor3 = Color3.fromRGB(255, 185, 90)
+			statusStroke.Color = Color3.fromRGB(255, 185, 90)
+		elseif bunkerStateText == "ENTER ONLY (HEMAT)" then
+			StatusLabel.TextColor3 = Color3.fromRGB(165, 210, 255)
+			statusStroke.Color = Color3.fromRGB(135, 195, 255)
+		else
+			StatusLabel.TextColor3 = Color3.fromRGB(145, 210, 255)
+			statusStroke.Color = Color3.fromRGB(145, 210, 255)
+		end
+	end
+end
+
+-- === ANTI-IDLE RINGAN & AMAN UNTUK SEAT BUNKER ===
+local function pulseAntiIdle()
+	lastAntiIdleTick = os.clock()
+	if VirtualUser then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+		return
+	end
+	if VirtualInputManager then
+		pcall(function()
+			local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+			VirtualInputManager:SendMouseMoveEvent(vp.X * 0.5, vp.Y * 0.5, game)
+		end)
+	end
+end
+
+-- === MONITOR DARAH BUNKER (INSTAN VIA SIGNAL) ===
+local function getActiveBunkerRoot2D()
+	local gameView = PlayerGui:FindFirstChild("GameView")
+	local world = gameView and gameView:FindFirstChild("World")
+	local structures = world and world:FindFirstChild("Structures")
+	if not structures then return nil end
+
+	for _, d in ipairs(structures:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible and string.match(tostring(d.Text or ""), "^%s*%d+%s*/%s*4%s*$") then
+			return d.Parent and d.Parent.Parent or d.Parent
+		end
+	end
+	return nil
+end
+
+local function findBunkerFillFrame()
+	local bunkerRoot = getActiveBunkerRoot2D()
+	if not bunkerRoot then return nil end
+
+	for _, d in ipairs(bunkerRoot:GetDescendants()) do
+		if d:IsA("Frame") and math.abs(d.Size.X.Offset - 64) <= 2 then
+			for _, child in ipairs(d:GetChildren()) do
+				if child:IsA("Frame") then
+					return child
+				end
+			end
+		end
+	end
+
+	for _, d in ipairs(bunkerRoot:GetDescendants()) do
+		if d:IsA("Frame") and d.Size.Y.Scale >= 0.99 and d.Size.X.Scale >= 0 and d.Size.X.Scale <= 1 then
+			if d.Parent and d.Parent:IsA("Frame") and d.Parent.Size.X.Offset >= 40 then
+				return d
+			end
+		end
+	end
+
+	return nil
+end
+
+local function renderBunkerHp(fillFrame)
+	if not fillFrame or not fillFrame.Parent then
+		local key = "NONE"
+		if key == lastHpKey then return end
+		lastHpKey = key
+		HpValLabel.Text = "--"
+		HpValLabel.TextColor3 = Color3.fromRGB(170, 180, 200)
+		HpBarFill.Size = UDim2.new(0, 0, 1, 0)
+		HpBarFill.BackgroundColor3 = Color3.fromRGB(90, 100, 120)
+		hpStroke.Color = Color3.fromRGB(90, 110, 145)
+		return
+	end
+
+	local ratio = math.clamp(fillFrame.Size.X.Scale, 0, 1)
+	local pct = math.floor(ratio * 100 + 0.5)
+	local vis = fillFrame.Visible and 1 or 0
+	local key = string.format("%d_%d", pct, vis)
+	if key == lastHpKey then return end
+	lastHpKey = key
+
+	HpValLabel.Text = string.format("%d%%", pct)
+	HpBarFill.Size = UDim2.new(ratio, 0, 1, 0)
+
+	if ratio <= 0.25 then
+		HpValLabel.TextColor3 = Color3.fromRGB(255, 110, 120)
+		HpBarFill.BackgroundColor3 = Color3.fromRGB(225, 55, 65)
+		hpStroke.Color = Color3.fromRGB(225, 55, 65)
+	elseif ratio <= 0.50 then
+		HpValLabel.TextColor3 = Color3.fromRGB(255, 210, 95)
+		HpBarFill.BackgroundColor3 = Color3.fromRGB(235, 175, 45)
+		hpStroke.Color = Color3.fromRGB(235, 175, 45)
+	else
+		HpValLabel.TextColor3 = Color3.fromRGB(130, 235, 170)
+		HpBarFill.BackgroundColor3 = Color3.fromRGB(45, 185, 105)
+		hpStroke.Color = Color3.fromRGB(90, 150, 120)
+	end
+end
+
+local function unbindHpTarget()
+	if hpSizeConn then
+		pcall(function() hpSizeConn:Disconnect() end)
+		hpSizeConn = nil
+	end
+	if hpVisConn then
+		pcall(function() hpVisConn:Disconnect() end)
+		hpVisConn = nil
+	end
+	boundHpTarget = nil
+end
+
+local function syncHpBinding()
+	local target = findBunkerFillFrame()
+	if boundHpTarget == target and target ~= nil then
+		renderBunkerHp(target)
+		return
+	end
+	unbindHpTarget()
+	boundHpTarget = target
+	renderBunkerHp(target)
+
+	if target then
+		hpSizeConn = target:GetPropertyChangedSignal("Size"):Connect(function()
+			renderBunkerHp(target)
+		end)
+		hpVisConn = target:GetPropertyChangedSignal("Visible"):Connect(function()
+			renderBunkerHp(target)
+		end)
+	end
+end
+
+-- === ANTI DOUBLE-TAP SAAT MASUK BUNKER ===
+local function isGuiVisible(inst)
+	local cur = inst
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function isExitText(txt)
+	local low = string.lower(tostring(txt or ""))
+	return string.find(low, "exit", 1, true) ~= nil or string.find(low, "keluar", 1, true) ~= nil
+end
+
+local function isEnterCandidateText(txt)
+	local low = string.lower(tostring(txt or ""))
+	if low == "" or isExitText(low) then
+		return false
+	end
+	if string.match(low, "^%s*%d+%s*/%s*%d+%s*$") then
+		return false
+	end
+	return string.find(low, "enter bunker", 1, true) ~= nil
+		or string.find(low, "masuk bunker", 1, true) ~= nil
+		or string.find(low, "enter", 1, true) ~= nil
+		or string.find(low, "masuk", 1, true) ~= nil
+end
+
+local function getObjectPos(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart.Position end
+		local ok, pivot = pcall(function() return inst:GetPivot() end)
+		if ok and typeof(pivot) == "CFrame" then return pivot.Position end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.Position end
+	end
+	return nil
+end
+
+local function getRequestRemote()
+	local remotes = RS:FindFirstChild("Remotes")
+	local req = (remotes and remotes:FindFirstChild("Request")) or RS:FindFirstChild("Request", true)
+	return (req and req:IsA("RemoteEvent")) and req or nil
+end
+
+local function firePlaceSlot(slotId)
+	local req = getRequestRemote()
+	if req then
+		return pcall(function()
+			req:FireServer("Place", slotId)
+		end)
+	end
+	return false
+end
+
+local function pressEnterBunker(targetBtn, prompt, clickDet, myPos, bunkerPos)
+	local triggeredDirect = false
+
+	if prompt and prompt.Enabled and typeof(fireproximityprompt) == "function" then
+		pcall(function()
+			fireproximityprompt(prompt)
+			triggeredDirect = true
+		end)
+	end
+
+	if not triggeredDirect and clickDet and typeof(fireclickdetector) == "function" then
+		pcall(function()
+			fireclickdetector(clickDet)
+			triggeredDirect = true
+		end)
+	end
+
+	local btnObj = targetBtn and (targetBtn:IsA("GuiButton") and targetBtn or targetBtn:FindFirstAncestorWhichIsA("GuiButton"))
+	if not triggeredDirect and btnObj then
+		pcall(function()
+			if typeof(firesignal) == "function" then
+				firesignal(btnObj.MouseButton1Click)
+				firesignal(btnObj.Activated)
+				triggeredDirect = true
+			end
+		end)
+		if not triggeredDirect and VirtualInputManager then
+			local pos = btnObj.AbsolutePosition + (btnObj.AbsoluteSize * 0.5)
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+				VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+				triggeredDirect = true
+			end)
+		end
+	end
+
+	local alreadyNearBunker = (myPos ~= nil and bunkerPos ~= nil and (myPos - bunkerPos).Magnitude <= NEAR_BUNKER_NO_F_RADIUS)
+	if not triggeredDirect and not alreadyNearBunker and VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+		end)
+	end
+end
+
+local function trackUiElement(desc)
+	if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then return end
+	if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+		local low = string.lower(tostring(desc.Text or ""))
+		if isExitText(low) or isEnterCandidateText(low) then
+			actionUiElements[desc] = true
+		end
+		if not textSignals[desc] then
+			textSignals[desc] = desc:GetPropertyChangedSignal("Text"):Connect(function()
+				if not desc.Parent then return end
+				local l = string.lower(tostring(desc.Text or ""))
+				if isExitText(l) or isEnterCandidateText(l) then
+					actionUiElements[desc] = true
+				end
+			end)
+		end
+	end
+end
+
+local function trackWorkspaceElement(obj)
+	if obj:IsA("ProximityPrompt") then
+		trackedPrompts[obj] = true
+	elseif obj:IsA("ClickDetector") then
+		trackedClickDetectors[obj] = true
+	elseif (obj:IsA("Model") or obj:IsA("BasePart")) and string.find(string.lower(obj.Name), "bunker", 1, true) then
+		if not activeBunkerObj or not activeBunkerObj.Parent then
+			activeBunkerObj = obj
+		end
+	end
+end
+
+local function findBunkerUi()
+	local enterBtn, exitFound = nil, false
+	for el in pairs(actionUiElements) do
+		if not el.Parent then
+			actionUiElements[el] = nil
+		elseif isGuiVisible(el) and (el:IsA("TextLabel") or el:IsA("TextButton")) then
+			local low = string.lower(tostring(el.Text or ""))
+			if isExitText(low) then
+				exitFound = true
+			elseif isEnterCandidateText(low) then
+				enterBtn = el:IsA("GuiButton") and el or el:FindFirstAncestorWhichIsA("GuiButton") or el
+			end
+		end
+	end
+	return enterBtn, exitFound
+end
+
+local function getNearestInteractable(myPos)
+	if not myPos then return nil, nil, nil end
+	local bestPrompt, bestClick, bestPos, bestDist = nil, nil, nil, ENTER_DETECT_RADIUS
+
+	for prompt in pairs(trackedPrompts) do
+		if not prompt.Parent or not prompt:IsDescendantOf(workspace) then
+			trackedPrompts[prompt] = nil
+		elseif prompt.Enabled then
+			local actLow = string.lower(tostring(prompt.ActionText or "") .. " " .. tostring(prompt.ObjectText or ""))
+			if not isExitText(actLow) then
+				local pPart = prompt.Parent
+				local pos = (pPart:IsA("BasePart") and pPart.Position)
+					or (pPart:IsA("Attachment") and pPart.WorldPosition)
+					or nil
+				if pos then
+					local d = (pos - myPos).Magnitude
+					if d <= bestDist then
+						bestDist, bestPrompt, bestClick, bestPos = d, prompt, nil, pos
+					end
+				end
+			end
+		end
+	end
+
+	for cd in pairs(trackedClickDetectors) do
+		if not cd.Parent or not cd:IsDescendantOf(workspace) then
+			trackedClickDetectors[cd] = nil
+		else
+			local pPart = cd.Parent
+			local pos = pPart and pPart:IsA("BasePart") and pPart.Position or nil
+			if pos then
+				local d = (pos - myPos).Magnitude
+				if d <= bestDist then
+					bestDist, bestPrompt, bestClick, bestPos = d, nil, cd, pos
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestClick, bestPos
+end
+
+local function isBunkerAtBottom(myPos, interactPos, objPos)
+	local targetPos = interactPos or objPos
+	if not myPos or not targetPos then
+		return nil
+	end
+	return (targetPos.Y <= (myPos.Y + 4.5))
+end
+
+local function stepSpamPlace2(now)
+	if not isSpamPlace2Enabled then return end
+	if (now - lastSpamPlace2Tick) < SPAM_PLACE2_INTERVAL then return end
+	lastSpamPlace2Tick = now
+
+	if firePlaceSlot(2) then
+		place2SpamCount += 1
+	end
+end
+
+local function stepBunker(now)
+	if (now - lastAntiIdleTick) >= ANTI_IDLE_INTERVAL then
+		pulseAntiIdle()
+	end
+
+	stepSpamPlace2(now)
+
+	if activeBunkerObj and not activeBunkerObj.Parent then
+		activeBunkerObj = nil
+	end
+
+	local enterBtn, exitFound = findBunkerUi()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local isSeated = hum and hum.Sit or false
+
+	if exitFound or isSeated then
+		postEnterLockUntil = 0
+		bunkerReadySinceTick = nil
+		lastInsideOrExitTick = now
+		lastConfirmedInsideTick = now
+		bunkerStateText = "EXIT BUNKER (AMAN)"
+		return
+	end
+
+	local myPos = hrp and hrp.Position
+	local prompt, clickDet, interactPos = getNearestInteractable(myPos)
+	local objPos = getObjectPos(activeBunkerObj)
+	local bunkerPos = interactPos or objPos
+	local hasEnterInfo = (enterBtn ~= nil) or (prompt ~= nil) or (clickDet ~= nil)
+	local bunkerStillExists = (objPos ~= nil) or (boundHpTarget ~= nil and boundHpTarget.Parent ~= nil)
+
+	if not bunkerStillExists and not hasEnterInfo then
+		lastConfirmedInsideTick = 0
+		lastInsideOrExitTick = 0
+		bunkerReadySinceTick = nil
+	end
+
+	if bunkerStillExists and (now - lastConfirmedInsideTick) < INSIDE_HOLD_DURATION then
+		bunkerStateText = "EXIT BUNKER (AMAN)"
+		return
+	end
+
+	if hasEnterInfo then
+		local bottomStatus = isBunkerAtBottom(myPos, interactPos, objPos)
+
+		if bottomStatus == false then
+			bunkerReadySinceTick = nil
+			bunkerStateText = "TURUN..."
+			return
+		end
+
+		if not bunkerReadySinceTick then
+			bunkerReadySinceTick = now
+		end
+
+		local neededDelay = (bottomStatus == true) and DROP_SETTLE_DELAY or UI_ONLY_DELAY
+		if (now - bunkerReadySinceTick) < neededDelay then
+			bunkerStateText = "TURUN..."
+			return
+		end
+
+		bunkerStateText = "ENTER BUNKER"
+		if now >= postEnterLockUntil and (now - lastBunkerEnterTick) >= BUNKER_ENTER_INTERVAL then
+			lastBunkerEnterTick = now
+			postEnterLockUntil = now + POST_ENTER_LOCKOUT
+			lastInsideOrExitTick = now
+			pressEnterBunker(enterBtn, prompt, clickDet, myPos, bunkerPos)
+		end
+		return
+	end
+
+	bunkerReadySinceTick = nil
+
+	if (now - lastInsideOrExitTick) < ENTER_SETTLE_GRACE then
+		bunkerStateText = "ENTER BUNKER"
+		return
+	end
+
+	if not isAutoPlaceEnabled then
+		bunkerStateText = "ENTER ONLY (HEMAT)"
+		return
+	end
+
+	bunkerStateText = "PASANG"
+	if (now - lastBunkerPlaceTick) >= BUNKER_PLACE_COOLDOWN then
+		lastBunkerPlaceTick = now
+		if firePlaceSlot(1) then
+			triggerCount += 1
+		end
+	end
+end
+
+syncUi()
+updateStatusLabel()
+
+task.spawn(function()
+	for _, d in ipairs(PlayerGui:GetDescendants()) do
+		trackUiElement(d)
+	end
+	for _, w in ipairs(workspace:GetDescendants()) do
+		trackWorkspaceElement(w)
+	end
+	syncHpBinding()
+end)
+
+table.insert(connections, LocalPlayer.Idled:Connect(pulseAntiIdle))
+
+MiniBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	syncUi()
+end)
+
+ToggleBtn.MouseButton1Click:Connect(toggleAutoPlace)
+SpamPlace2Btn.MouseButton1Click:Connect(toggleSpamPlace2)
+
+table.insert(connections, UIS.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.K then
+		toggleAutoPlace()
+	elseif input.KeyCode == Enum.KeyCode.L then
+		toggleSpamPlace2()
+	end
+end))
+
+if ProximityPromptService then
+	table.insert(connections, ProximityPromptService.PromptShown:Connect(function(prompt)
+		if prompt and prompt.Enabled then
+			trackedPrompts[prompt] = true
+		end
+	end))
+end
+
+CloseBtn.MouseButton1Click:Connect(function()
+	unbindHpTarget()
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end) end
+	end
+	for _, s in pairs(textSignals) do
+		if typeof(s) == "RBXScriptConnection" then pcall(function() s:Disconnect() end) end
+	end
+	ScreenGui:Destroy()
+end)
+
+table.insert(connections, PlayerGui.DescendantAdded:Connect(trackUiElement))
+table.insert(connections, workspace.DescendantAdded:Connect(trackWorkspaceElement))
+table.insert(connections, workspace.DescendantRemoving:Connect(function(obj)
+	trackedPrompts[obj] = nil
+	trackedClickDetectors[obj] = nil
+	if obj == activeBunkerObj then
+		activeBunkerObj = nil
+		bunkerReadySinceTick = nil
+		lastConfirmedInsideTick = 0
+		lastInsideOrExitTick = 0
+	end
+end))
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not ScreenGui.Parent then return end
+	stepBunker(os.clock())
+	updateStatusLabel()
+end))
+
+task.spawn(function()
+	while ScreenGui.Parent do
+		syncHpBinding()
+		task.wait(0.2)
+	end
+end)
