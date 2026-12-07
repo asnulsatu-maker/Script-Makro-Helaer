@@ -1,0 +1,984 @@
+--[[
+	Auto Control (versi ringan + UI baru)
+	Fitur: Auto Upgrade Gun/HP, Auto Skip Wave, Auto Give Up, Anti-AFK,
+	       Loop Place 1-2-3 (100ms) + mode "hanya saat HP Max", Force MAX, Reset, Master.
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local VirtualInputManager = nil
+do
+	local ok, svc = pcall(function() return game:GetService("VirtualInputManager") end)
+	if ok then VirtualInputManager = svc end
+end
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+------------------------------------------------------------------
+-- Konfigurasi & state
+------------------------------------------------------------------
+local masterEnabled = true
+local isMinimized = false
+local autoUpgradeGun = true
+local autoUpgradeHealth = true
+local autoSkipWave = true
+local autoGiveUp = true
+local antiAfkEnabled = true
+local autoPlaceLoop = false        -- Loop Place 1,2,3 (default OFF)
+local placeLoopNeedHpMax = false   -- Loop Place hanya jalan saat HP sudah MAX
+
+local manualGunMaxed = false
+local manualHpMaxed = false
+local gunMaxedDetected = false
+local hpMaxedDetected = false
+
+local UPGRADE_GUN_INTERVAL = 0.35
+local UPGRADE_HP_INTERVAL = 0.35
+local SKIP_WAVE_INTERVAL = 0.85
+local SKIPPING_STATE_HOLD = 1.20
+local GIVEUP_INTERVAL = 0.10       -- 100 ms
+local PLACE_LOOP_INTERVAL = 0.10   -- 100 ms
+local ANTI_AFK_INTERVAL = 60.0
+local SCAN_INTERVAL = 0.30
+local RENDER_INTERVAL = 0.10       -- batas refresh label/status UI (10x per detik)
+local REMOTE_RETRY_INTERVAL = 1.0
+
+local placeLoopIndex = 0
+local placeLoopSent = 0
+local gunBuySent = 0
+local hpBuySent = 0
+local skipWaveSent = 0
+local giveUpSent = 0
+local antiAfkPulseCount = 0
+
+local lastGunBuyTick = 0
+local lastHpBuyTick = 0
+local lastSkipWaveTick = 0
+local lastSkippingSeenClock = -math.huge
+local lastGiveUpTick = 0
+local lastPlaceLoopTick = 0
+local lastAntiAfkTick = 0
+local lastScanTick = 0
+local lastResetClock = 0
+local lastRenderClock = 0
+
+local skipUiDetectedNow = false
+local skippingTextDetectedNow = false
+
+local connections = {}
+
+-- UI dirty flag: perubahan state cukup menandai, render dibatasi 10x/detik
+local dirtyUI = true
+local render -- forward declaration
+local resetState -- forward declaration
+
+local function syncUI()
+	dirtyUI = true
+end
+
+------------------------------------------------------------------
+-- GUI parent & pembersihan UI lama
+------------------------------------------------------------------
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	local okCore = pcall(function() return CoreGui:GetChildren() end)
+	if okCore then
+		return CoreGui
+	end
+	return PlayerGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ CoreGui, PlayerGui, guiParent }) do
+	for _, nm in ipairs({ "AutoControlUI", "AutoGunHPUI", "Place2Place3AutoUI" }) do
+		pcall(function()
+			local old = p:FindFirstChild(nm)
+			if old then old:Destroy() end
+		end)
+	end
+end
+
+------------------------------------------------------------------
+-- Helper UI
+------------------------------------------------------------------
+local C = {
+	bg = Color3.fromRGB(15, 16, 22),
+	card = Color3.fromRGB(24, 26, 36),
+	chip = Color3.fromRGB(18, 20, 28),
+	stroke = Color3.fromRGB(42, 45, 62),
+	text = Color3.fromRGB(233, 235, 242),
+	muted = Color3.fromRGB(128, 136, 160),
+	on = Color3.fromRGB(64, 201, 168),
+	off = Color3.fromRGB(56, 60, 80),
+	warn = Color3.fromRGB(245, 190, 80),
+	warnBg = Color3.fromRGB(54, 44, 24),
+	info = Color3.fromRGB(104, 168, 252),
+	infoBg = Color3.fromRGB(24, 38, 60),
+	danger = Color3.fromRGB(232, 84, 96),
+	btn = Color3.fromRGB(34, 37, 52),
+}
+
+local orderCounter = 0
+local function ord()
+	orderCounter = orderCounter + 1
+	return orderCounter
+end
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	if o:IsA("GuiObject") then o.BorderSizePixel = 0 end
+	for k, v in pairs(props) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local function round(inst, r)
+	make("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
+	return inst
+end
+
+local function stroke(inst, color, thickness, transparency)
+	make("UIStroke", {
+		Color = color or C.stroke,
+		Thickness = thickness or 1,
+		Transparency = transparency or 0,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, inst)
+	return inst
+end
+
+local function label(parent, props)
+	props.BackgroundTransparency = 1
+	props.Font = props.Font or Enum.Font.Gotham
+	props.TextColor3 = props.TextColor3 or C.text
+	props.TextSize = props.TextSize or 12
+	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+	return make("TextLabel", props, parent)
+end
+
+local function button(parent, props)
+	props.Text = props.Text or ""
+	props.AutoButtonColor = false
+	props.Font = props.Font or Enum.Font.GothamBold
+	props.TextColor3 = props.TextColor3 or C.text
+	props.TextSize = props.TextSize or 12
+	return make("TextButton", props, parent)
+end
+
+local function setProp(obj, prop, value)
+	if obj[prop] ~= value then obj[prop] = value end
+end
+
+local function isGuiVisible(inst)
+	local cur = inst
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+------------------------------------------------------------------
+-- Bangun UI
+------------------------------------------------------------------
+local ScreenGui = make("ScreenGui", {
+	Name = "AutoControlUI",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 1020,
+}, nil)
+
+local MainFrame = make("Frame", {
+	Size = UDim2.new(0, 300, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	Position = UDim2.new(0.03, 0, 0.07, 0),
+	BackgroundColor3 = C.bg,
+	Active = true,
+}, ScreenGui)
+round(MainFrame, 12)
+stroke(MainFrame, C.stroke, 1)
+make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 0) }, MainFrame)
+
+local uiScale = make("UIScale", {}, MainFrame)
+local function updateScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	local minDim = math.min(vp.X, vp.Y)
+	local scale = math.clamp(minDim / 540, 0.85, 1.3)
+	if vp.X < 650 then
+		scale = math.clamp(vp.X / 390, 0.85, 1.2)
+	end
+	uiScale.Scale = scale
+end
+updateScale()
+if Camera then
+	table.insert(connections, Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+end
+
+-- Header
+local Header = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 44),
+	BackgroundTransparency = 1,
+	Active = true,
+	LayoutOrder = ord(),
+}, MainFrame)
+
+local Dot = make("Frame", {
+	Position = UDim2.new(0, 14, 0, 18),
+	Size = UDim2.new(0, 8, 0, 8),
+	BackgroundColor3 = C.on,
+}, Header)
+round(Dot, 4)
+
+label(Header, {
+	Position = UDim2.new(0, 30, 0, 7),
+	Size = UDim2.new(1, -110, 0, 18),
+	Text = "Auto Control",
+	TextSize = 14,
+	Font = Enum.Font.GothamBold,
+})
+local Subtitle = label(Header, {
+	Position = UDim2.new(0, 30, 0, 24),
+	Size = UDim2.new(1, -110, 0, 13),
+	Text = "Aktif",
+	TextSize = 10,
+	TextColor3 = C.muted,
+})
+
+local MiniBtn = button(Header, {
+	Position = UDim2.new(1, -66, 0.5, -12),
+	Size = UDim2.new(0, 24, 0, 24),
+	BackgroundColor3 = C.btn,
+	Text = "-",
+	TextSize = 14,
+	TextColor3 = C.muted,
+})
+round(MiniBtn, 7)
+
+local CloseBtn = button(Header, {
+	Position = UDim2.new(1, -36, 0.5, -12),
+	Size = UDim2.new(0, 24, 0, 24),
+	BackgroundColor3 = C.btn,
+	Text = "X",
+	TextSize = 11,
+	TextColor3 = C.danger,
+})
+round(CloseBtn, 7)
+
+make("Frame", {
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 0, 1, 0),
+	Size = UDim2.new(1, 0, 0, 1),
+	BackgroundColor3 = C.stroke,
+	BackgroundTransparency = 0.35,
+}, Header)
+
+-- Drag lewat header (mouse & touch), koneksi hanya aktif saat drag
+do
+	local dragging, dragStart, startPos, moveConn = false, nil, nil, nil
+	table.insert(connections, Header.InputBegan:Connect(function(input)
+		local t = input.UserInputType
+		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = MainFrame.Position
+			if moveConn then moveConn:Disconnect() end
+			moveConn = UserInputService.InputChanged:Connect(function(inp)
+				if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement
+					or inp.UserInputType == Enum.UserInputType.Touch) then
+					local d = (inp.Position - dragStart) / uiScale.Scale
+					MainFrame.Position = UDim2.new(
+						startPos.X.Scale, startPos.X.Offset + d.X,
+						startPos.Y.Scale, startPos.Y.Offset + d.Y
+					)
+				end
+			end)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if moveConn then moveConn:Disconnect() moveConn = nil end
+				end
+			end)
+		end
+	end))
+end
+
+-- Body
+local Body = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	LayoutOrder = ord(),
+}, MainFrame)
+make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6) }, Body)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 12),
+	PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10),
+}, Body)
+
+-- Kartu status
+local StatusCard = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 78),
+	BackgroundColor3 = C.card,
+	LayoutOrder = ord(),
+}, Body)
+round(StatusCard, 9)
+stroke(StatusCard, C.stroke, 1)
+
+local function chip(xScale, xOffset, title)
+	local f = make("Frame", {
+		Position = UDim2.new(xScale, xOffset, 0, 8),
+		Size = UDim2.new(0.5, -12, 0, 42),
+		BackgroundColor3 = C.chip,
+	}, StatusCard)
+	round(f, 7)
+	label(f, {
+		Position = UDim2.new(0, 10, 0, 5), Size = UDim2.new(1, -20, 0, 12),
+		Text = title, TextSize = 9, Font = Enum.Font.GothamBold, TextColor3 = C.muted,
+	})
+	return label(f, {
+		Position = UDim2.new(0, 10, 0, 20), Size = UDim2.new(1, -20, 0, 18),
+		Text = "-", TextSize = 13, Font = Enum.Font.GothamBold,
+	})
+end
+local GunValue = chip(0, 8, "GUN DAMAGE")
+local HpValue = chip(0.5, 4, "HEALTH")
+
+local CountLabel = label(StatusCard, {
+	Position = UDim2.new(0, 8, 0, 55), Size = UDim2.new(1, -16, 0, 16),
+	Text = "", TextSize = 10, TextColor3 = C.muted, TextXAlignment = Enum.TextXAlignment.Center,
+})
+
+-- Section + kartu toggle
+local function section(text)
+	label(Body, {
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = string.upper(text),
+		TextSize = 9,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = C.muted,
+		LayoutOrder = ord(),
+	})
+end
+
+local function card()
+	local f = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.card,
+		LayoutOrder = ord(),
+	}, Body)
+	round(f, 9)
+	stroke(f, C.stroke, 1)
+	make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, f)
+	return f
+end
+
+local toggles = {}
+local switchTween = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function toggleRow(parent, text, getter, onClick, isLast)
+	local row = button(parent, {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundTransparency = 1,
+		LayoutOrder = ord(),
+	})
+	label(row, {
+		Position = UDim2.new(0, 12, 0, 0), Size = UDim2.new(1, -66, 1, 0),
+		Text = text, TextSize = 12,
+	})
+	local track = make("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.new(0, 34, 0, 18),
+		BackgroundColor3 = C.off,
+	}, row)
+	round(track, 9)
+	local knob = make("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.new(0, 14, 0, 14),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+	}, track)
+	round(knob, 7)
+	if not isLast then
+		make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.new(0.5, 0, 1, 0),
+			Size = UDim2.new(1, -24, 0, 1),
+			BackgroundColor3 = C.stroke,
+			BackgroundTransparency = 0.45,
+		}, row)
+	end
+
+	local last = nil
+	local function set(state)
+		if state == last then return end
+		local first = (last == nil)
+		last = state
+		local pos = state and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+		local col = state and C.on or C.off
+		if first then
+			knob.Position = pos
+			track.BackgroundColor3 = col
+		else
+			TweenService:Create(knob, switchTween, { Position = pos }):Play()
+			TweenService:Create(track, switchTween, { BackgroundColor3 = col }):Play()
+		end
+	end
+
+	row.MouseButton1Click:Connect(function()
+		onClick()
+		render()
+	end)
+	toggles[#toggles + 1] = { get = getter, set = set }
+end
+
+section("Upgrade")
+do
+	local c = card()
+	toggleRow(c, "Auto Upgrade Gun",
+		function() return autoUpgradeGun end,
+		function()
+			autoUpgradeGun = not autoUpgradeGun
+			if autoUpgradeGun then lastGunBuyTick = 0 end
+		end, false)
+	toggleRow(c, "Auto Upgrade HP",
+		function() return autoUpgradeHealth end,
+		function()
+			autoUpgradeHealth = not autoUpgradeHealth
+			if autoUpgradeHealth then lastHpBuyTick = 0 end
+		end, true)
+end
+
+section("Wave & Sistem")
+do
+	local c = card()
+	toggleRow(c, "Auto Skip Wave",
+		function() return autoSkipWave end,
+		function()
+			autoSkipWave = not autoSkipWave
+			if autoSkipWave then lastSkipWaveTick = 0 lastScanTick = 0 end
+		end, false)
+	toggleRow(c, "Auto Give Up (Ready)",
+		function() return autoGiveUp end,
+		function()
+			autoGiveUp = not autoGiveUp
+			if autoGiveUp then lastGiveUpTick = 0 end
+		end, false)
+	toggleRow(c, "Anti-AFK",
+		function() return antiAfkEnabled end,
+		function()
+			antiAfkEnabled = not antiAfkEnabled
+			if antiAfkEnabled then lastAntiAfkTick = os.clock() end
+		end, true)
+end
+
+section("Place")
+do
+	local c = card()
+	toggleRow(c, "Loop Place 1-2-3 (100ms)",
+		function() return autoPlaceLoop end,
+		function()
+			autoPlaceLoop = not autoPlaceLoop
+			if autoPlaceLoop then lastPlaceLoopTick = 0 end
+		end, false)
+	toggleRow(c, "Loop hanya saat HP Max",
+		function() return placeLoopNeedHpMax end,
+		function()
+			placeLoopNeedHpMax = not placeLoopNeedHpMax
+			lastPlaceLoopTick = 0
+		end, true)
+end
+
+-- Force MAX
+local ForceRow = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+	LayoutOrder = ord(),
+}, Body)
+local ForceGunBtn = button(ForceRow, {
+	Size = UDim2.new(0.5, -3, 1, 0),
+	BackgroundColor3 = C.card, Text = "Force Gun MAX", TextSize = 10, TextColor3 = C.muted,
+})
+round(ForceGunBtn, 8)
+stroke(ForceGunBtn, C.stroke, 1)
+local ForceHpBtn = button(ForceRow, {
+	Position = UDim2.new(0.5, 3, 0, 0),
+	Size = UDim2.new(0.5, -3, 1, 0),
+	BackgroundColor3 = C.card, Text = "Force HP MAX", TextSize = 10, TextColor3 = C.muted,
+})
+round(ForceHpBtn, 8)
+stroke(ForceHpBtn, C.stroke, 1)
+
+-- Reset + Master
+local BottomRow = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 36),
+	BackgroundTransparency = 1,
+	LayoutOrder = ord(),
+}, Body)
+local ResetBtn = button(BottomRow, {
+	Size = UDim2.new(0.28, 0, 1, 0),
+	BackgroundColor3 = C.card, Text = "Reset", TextSize = 12, TextColor3 = C.muted,
+})
+round(ResetBtn, 9)
+stroke(ResetBtn, C.stroke, 1)
+local MasterBtn = button(BottomRow, {
+	Position = UDim2.new(0.28, 6, 0, 0),
+	Size = UDim2.new(0.72, -6, 1, 0),
+	BackgroundColor3 = C.on, Text = "MASTER  ON", TextSize = 13, TextColor3 = Color3.fromRGB(8, 28, 24),
+})
+round(MasterBtn, 9)
+
+ScreenGui.Parent = guiParent
+
+------------------------------------------------------------------
+-- Logika status
+------------------------------------------------------------------
+local function isGunMaxed()
+	return manualGunMaxed or gunMaxedDetected
+end
+
+local function isHpMaxed()
+	return manualHpMaxed or hpMaxedDetected
+end
+
+local function isSkippingActive(nowClock)
+	return skippingTextDetectedNow or ((nowClock - lastSkippingSeenClock) < SKIPPING_STATE_HOLD)
+end
+
+local function checkMaxLow(low)
+	local changed = false
+	if not gunMaxedDetected and string.find(low, "gun damage is maxed out", 1, true) then
+		gunMaxedDetected, changed = true, true
+	end
+	if not hpMaxedDetected and string.find(low, "health is maxed out", 1, true) then
+		hpMaxedDetected, changed = true, true
+	end
+	return changed
+end
+
+local function checkMaxText(raw)
+	if typeof(raw) ~= "string" or raw == "" then return false end
+	return checkMaxLow(string.lower(raw))
+end
+
+------------------------------------------------------------------
+-- Render UI (hanya mengubah properti yang berubah)
+------------------------------------------------------------------
+local function styleBtn(btn, text, color, bg)
+	setProp(btn, "Text", text)
+	setProp(btn, "TextColor3", color)
+	setProp(btn, "BackgroundColor3", bg)
+end
+
+function render()
+	dirtyUI = false
+	lastRenderClock = os.clock()
+
+	setProp(Body, "Visible", not isMinimized)
+	setProp(MiniBtn, "Text", isMinimized and "+" or "-")
+	setProp(Dot, "BackgroundColor3", masterEnabled and C.on or C.danger)
+	setProp(Subtitle, "Text", masterEnabled and "Aktif" or "Dijeda")
+
+	for i = 1, #toggles do
+		local t = toggles[i]
+		t.set(t.get())
+	end
+
+	if manualGunMaxed then
+		styleBtn(ForceGunBtn, "Force Gun MAX · ON", C.warn, C.warnBg)
+	elseif gunMaxedDetected then
+		styleBtn(ForceGunBtn, "Gun MAX · AUTO", C.info, C.infoBg)
+	else
+		styleBtn(ForceGunBtn, "Force Gun MAX", C.muted, C.card)
+	end
+
+	if manualHpMaxed then
+		styleBtn(ForceHpBtn, "Force HP MAX · ON", C.warn, C.warnBg)
+	elseif hpMaxedDetected then
+		styleBtn(ForceHpBtn, "HP MAX · AUTO", C.info, C.infoBg)
+	else
+		styleBtn(ForceHpBtn, "Force HP MAX", C.muted, C.card)
+	end
+
+	local gunMax, hpMax = isGunMaxed(), isHpMaxed()
+	if gunMax then
+		setProp(GunValue, "Text", "MAX")
+		setProp(GunValue, "TextColor3", C.on)
+	else
+		setProp(GunValue, "Text", string.format("UPG · %dx", gunBuySent))
+		setProp(GunValue, "TextColor3", C.warn)
+	end
+	if hpMax then
+		setProp(HpValue, "Text", "MAX")
+		setProp(HpValue, "TextColor3", C.on)
+	elseif gunMax then
+		setProp(HpValue, "Text", string.format("UPG · %dx", hpBuySent))
+		setProp(HpValue, "TextColor3", C.warn)
+	else
+		setProp(HpValue, "Text", string.format("WAIT · %dx", hpBuySent))
+		setProp(HpValue, "TextColor3", C.muted)
+	end
+
+	setProp(CountLabel, "Text", string.format(
+		"Skip %d  ·  GiveUp %d  ·  AFK %d  ·  Place %d",
+		skipWaveSent, giveUpSent, antiAfkPulseCount, placeLoopSent
+	))
+
+	if masterEnabled then
+		styleBtn(MasterBtn, "MASTER  ON", Color3.fromRGB(8, 28, 24), C.on)
+	else
+		styleBtn(MasterBtn, "MASTER  OFF", Color3.new(1, 1, 1), C.danger)
+	end
+end
+
+------------------------------------------------------------------
+-- Pemindaian GUI game (cache objek teks, tanpa GetDescendants berulang)
+------------------------------------------------------------------
+local textObjs = {}   -- [TextLabel/TextButton] = 1, [TextBox] = 2
+local valueObjs = {}  -- [StringValue] = true
+local nameObjs = {}   -- GuiObject non-teks yang namanya mengandung "skip"
+
+local function register(d)
+	if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+		if not d:IsDescendantOf(ScreenGui) then
+			textObjs[d] = d:IsA("TextBox") and 2 or 1
+		end
+	elseif d:IsA("StringValue") then
+		valueObjs[d] = true
+	elseif d:IsA("GuiObject") then
+		if string.find(string.lower(d.Name), "skip", 1, true) and not d:IsDescendantOf(ScreenGui) then
+			nameObjs[d] = true
+		end
+	end
+end
+
+for _, d in ipairs(PlayerGui:GetDescendants()) do
+	register(d)
+end
+
+local function scanGui(now)
+	local needMax = not (gunMaxedDetected and hpMaxedDetected)
+	local needSkip = autoSkipWave
+	if not needMax and not needSkip then return end
+	if (now - lastScanTick) < SCAN_INTERVAL then return end
+	lastScanTick = now
+
+	local maxChanged = false
+	local foundSkipping, foundSkipUi = false, false
+
+	if needMax then
+		for inst in pairs(valueObjs) do
+			if checkMaxText(inst.Value) then maxChanged = true end
+		end
+	end
+
+	for inst, kind in pairs(textObjs) do
+		local raw = inst.Text
+		if raw ~= "" then
+			local low = string.lower(raw)
+			if needMax and checkMaxLow(low) then maxChanged = true end
+			if needSkip and kind == 1 then
+				if string.find(low, "skipping", 1, true) then
+					foundSkipping = true
+					lastSkippingSeenClock = now
+				elseif string.find(low, "skip", 1, true) and isGuiVisible(inst) then
+					foundSkipUi = true
+				end
+			end
+		end
+	end
+
+	if needSkip then
+		for inst in pairs(nameObjs) do
+			if isGuiVisible(inst) then
+				local lowName = string.lower(inst.Name)
+				if string.find(lowName, "skipping", 1, true) then
+					foundSkipping = true
+					lastSkippingSeenClock = now
+				elseif string.find(lowName, "skip", 1, true) then
+					foundSkipUi = true
+				end
+			end
+		end
+		skipUiDetectedNow = foundSkipUi
+		skippingTextDetectedNow = foundSkipping
+	end
+
+	if maxChanged then syncUI() end
+end
+
+------------------------------------------------------------------
+-- Remote & Anti-AFK
+------------------------------------------------------------------
+local cachedRemote = nil
+local lastRemoteLookup = -math.huge
+
+local function getRequestRemote()
+	if cachedRemote and cachedRemote.Parent then return cachedRemote end
+	local now = os.clock()
+	if (now - lastRemoteLookup) < REMOTE_RETRY_INTERVAL then return nil end
+	lastRemoteLookup = now
+
+	local remotes = RS:FindFirstChild("Remotes")
+	local req = remotes and remotes:FindFirstChild("Request")
+	cachedRemote = (req and req:IsA("RemoteEvent")) and req or RS:FindFirstChild("Request", true)
+	return cachedRemote
+end
+
+local function fireRemote(...)
+	local req = getRequestRemote()
+	if not req then return false end
+	return (pcall(req.FireServer, req, ...))
+end
+
+local function sendAntiAfkPulse()
+	if VirtualInputManager then
+		local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+		local x = math.clamp(vp.X * 0.88, 10, math.max(10, vp.X - 10))
+		local y = math.clamp(vp.Y * 0.88, 10, math.max(10, vp.Y - 10))
+		pcall(function()
+			VirtualInputManager:SendMouseMoveEvent(x, y, game)
+			task.wait(0.02)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+			task.wait(0.02)
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+		end)
+		antiAfkPulseCount = antiAfkPulseCount + 1
+		return true
+	end
+	return false
+end
+
+------------------------------------------------------------------
+-- Reset
+------------------------------------------------------------------
+function resetState()
+	local now = os.clock()
+	if (now - lastResetClock) < 0.6 then return end
+	lastResetClock = now
+
+	gunMaxedDetected = false
+	hpMaxedDetected = false
+	manualGunMaxed = false
+	manualHpMaxed = false
+	placeLoopIndex = 0
+	placeLoopSent = 0
+	gunBuySent = 0
+	hpBuySent = 0
+	skipWaveSent = 0
+	giveUpSent = 0
+	lastGunBuyTick = 0
+	lastHpBuyTick = 0
+	lastSkipWaveTick = 0
+	lastSkippingSeenClock = -math.huge
+	lastGiveUpTick = 0
+	lastPlaceLoopTick = 0
+	lastScanTick = 0
+	skipUiDetectedNow = false
+	skippingTextDetectedNow = false
+	render()
+end
+
+------------------------------------------------------------------
+-- Langkah otomatis
+------------------------------------------------------------------
+local function stepUpgradeGun(now)
+	if not autoUpgradeGun then return end
+	if isGunMaxed() then return end
+	if (now - lastGunBuyTick) < UPGRADE_GUN_INTERVAL then return end
+
+	lastGunBuyTick = now
+	if fireRemote("Buy", "Gun") then
+		gunBuySent = gunBuySent + 1
+		syncUI()
+	end
+end
+
+local function stepUpgradeHealth(now)
+	if not autoUpgradeHealth then return end
+	if not isGunMaxed() then return end
+	if isHpMaxed() then return end
+	if (now - lastHpBuyTick) < UPGRADE_HP_INTERVAL then return end
+
+	lastHpBuyTick = now
+	if fireRemote("Buy", "Health") then
+		hpBuySent = hpBuySent + 1
+		syncUI()
+	end
+end
+
+local function stepAutoSkipWave(now)
+	if not autoSkipWave then return end
+	if isSkippingActive(now) then return end
+	if not skipUiDetectedNow then return end
+	if (now - lastSkipWaveTick) < SKIP_WAVE_INTERVAL then return end
+
+	lastSkipWaveTick = now
+	if fireRemote("SkipWave") then
+		skipWaveSent = skipWaveSent + 1
+		syncUI()
+	end
+end
+
+local function stepAutoGiveUp(now)
+	if not autoGiveUp then return end
+	if (now - lastGiveUpTick) < GIVEUP_INTERVAL then return end
+
+	lastGiveUpTick = now
+	if fireRemote("Ready") then
+		giveUpSent = giveUpSent + 1
+		syncUI()
+	end
+end
+
+local function stepPlaceLoop(now)
+	if not autoPlaceLoop then return end
+	if placeLoopNeedHpMax and not isHpMaxed() then return end
+	if (now - lastPlaceLoopTick) < PLACE_LOOP_INTERVAL then return end
+
+	lastPlaceLoopTick = now
+	placeLoopIndex = (placeLoopIndex % 3) + 1 -- 1 -> 2 -> 3 -> 1 ...
+	if fireRemote("Place", placeLoopIndex) then
+		placeLoopSent = placeLoopSent + 1
+		syncUI()
+	end
+end
+
+local function stepAntiAfk(now)
+	if not antiAfkEnabled then return end
+	if (now - lastAntiAfkTick) < ANTI_AFK_INTERVAL then return end
+
+	lastAntiAfkTick = now
+	if sendAntiAfkPulse() then
+		syncUI()
+	end
+end
+
+------------------------------------------------------------------
+-- Tombol header & bawah
+------------------------------------------------------------------
+MiniBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	render()
+end)
+
+ForceGunBtn.MouseButton1Click:Connect(function()
+	manualGunMaxed = not manualGunMaxed
+	if manualGunMaxed then lastHpBuyTick = 0 end
+	render()
+end)
+
+ForceHpBtn.MouseButton1Click:Connect(function()
+	manualHpMaxed = not manualHpMaxed
+	render()
+end)
+
+ResetBtn.MouseButton1Click:Connect(function()
+	resetState()
+end)
+
+MasterBtn.MouseButton1Click:Connect(function()
+	masterEnabled = not masterEnabled
+	if masterEnabled then
+		lastGunBuyTick = 0
+		lastHpBuyTick = 0
+		lastSkipWaveTick = 0
+		lastGiveUpTick = 0
+		lastPlaceLoopTick = 0
+	end
+	render()
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+	masterEnabled = false
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then
+			pcall(function() c:Disconnect() end)
+		end
+	end
+	table.clear(connections)
+	table.clear(textObjs)
+	table.clear(valueObjs)
+	table.clear(nameObjs)
+	ScreenGui:Destroy()
+end)
+
+------------------------------------------------------------------
+-- Event game
+------------------------------------------------------------------
+table.insert(connections, LocalPlayer.Idled:Connect(function()
+	if masterEnabled and antiAfkEnabled then
+		lastAntiAfkTick = os.clock()
+		sendAntiAfkPulse()
+		syncUI()
+	end
+end))
+
+table.insert(connections, PlayerGui.DescendantAdded:Connect(function(desc)
+	register(desc)
+	if textObjs[desc] ~= nil then
+		local text = desc.Text
+		if text ~= "" then
+			local low = string.lower(text)
+			if checkMaxLow(low) then
+				syncUI()
+			end
+			if string.find(low, "skipping", 1, true) then
+				lastSkippingSeenClock = os.clock()
+				skippingTextDetectedNow = true
+				syncUI()
+			end
+		end
+	elseif valueObjs[desc] then
+		if checkMaxText(desc.Value) then
+			syncUI()
+		end
+	end
+end))
+
+table.insert(connections, PlayerGui.DescendantRemoving:Connect(function(desc)
+	textObjs[desc] = nil
+	valueObjs[desc] = nil
+	nameObjs[desc] = nil
+end))
+
+table.insert(connections, LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	if ScreenGui and ScreenGui.Parent then
+		resetState()
+	end
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not ScreenGui.Parent then return end
+	local now = os.clock()
+
+	if dirtyUI and (now - lastRenderClock) >= RENDER_INTERVAL then
+		render()
+	end
+	if not masterEnabled then return end
+
+	scanGui(now)
+	stepUpgradeGun(now)
+	stepUpgradeHealth(now)
+	stepAutoSkipWave(now)
+	stepAutoGiveUp(now)
+	stepPlaceLoop(now)
+	stepAntiAfk(now)
+end))
+
+render()
